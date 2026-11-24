@@ -1271,6 +1271,7 @@ func (sw *saiSwitch) Reset() {
 	sw.vlan.Reset()
 	sw.port.Reset()
 	sw.hostif.Reset()
+	sw.tunnel.Reset()
 }
 
 // GetSwitchStats returns the statistics for the switch.
