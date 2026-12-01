@@ -15,6 +15,7 @@
 package saiserver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -120,16 +121,33 @@ func (hostif *hostif) CreateHostif(ctx context.Context, req *saipb.CreateHostifR
 			},
 		}
 	case saipb.HostifType_HOSTIF_TYPE_NETDEV:
-		ctlReq.Port = &pktiopb.HostPortControlMessage_Netdev{
-			Netdev: &pktiopb.NetdevPort{
-				Name: string(req.GetName()),
-			},
-		}
 		// For packets coming from a netdev hostif, send them out its corresponding port.
 		cpuPortReq := &saipb.GetSwitchAttributeRequest{Oid: req.GetSwitch(), AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_CPU_PORT}}
 		resp := &saipb.GetSwitchAttributeResponse{}
 		if err := hostif.mgr.PopulateAttributes(cpuPortReq, resp); err != nil {
 			return nil, err
+		}
+
+		netdev := &pktiopb.NetdevPort{
+			Name: string(req.GetName()),
+		}
+		macReq := &saipb.GetSwitchAttributeRequest{
+			Oid:      req.GetSwitch(),
+			AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_SRC_MAC_ADDRESS},
+		}
+		macResp := &saipb.GetSwitchAttributeResponse{}
+		if err := hostif.mgr.PopulateAttributes(macReq, macResp); err == nil {
+			mac := macResp.GetAttr().GetSrcMacAddress()
+			var zeroMAC [6]byte
+			if len(mac) > 0 && !bytes.Equal(mac, zeroMAC[:]) {
+				if len(mac) != len(zeroMAC) || mac[0]&0x01 != 0 {
+					return nil, status.Errorf(codes.InvalidArgument, "invalid switch source MAC address: %x", mac)
+				}
+				netdev.MacAddress = bytes.Clone(mac)
+			}
+		}
+		ctlReq.Port = &pktiopb.HostPortControlMessage_Netdev{
+			Netdev: netdev,
 		}
 		entry := fwdconfig.TableEntryAddRequest(hostif.dataplane.ID(), hostifToPortTable).
 			AppendEntry(fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_HOST_PORT_ID).WithUint64(id))),
