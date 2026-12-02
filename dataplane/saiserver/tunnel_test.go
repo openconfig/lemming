@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ import (
 	"github.com/openconfig/lemming/dataplane/forwarding/fwdconfig"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdcontext"
 	"github.com/openconfig/lemming/dataplane/forwarding/protocol/vxlan"
+	pktiopb "github.com/openconfig/lemming/dataplane/proto/packetio"
 	saipb "github.com/openconfig/lemming/dataplane/proto/sai"
 	"github.com/openconfig/lemming/dataplane/saiserver/attrmgr"
 	fwdpb "github.com/openconfig/lemming/proto/forwarding"
@@ -100,7 +102,22 @@ func TestCreateTunnel(t *testing.T) {
 								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
 								Instance: 1,
 							}},
-							FieldId: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							FieldId:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount:  6,
+							BitOffset: 2,
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:  &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount: 2,
 						},
 					},
 				}, {
@@ -149,6 +166,33 @@ func TestCreateTunnel(t *testing.T) {
 							Field:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
 							FieldId: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE}},
 							Value:   []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount:  6,
+							BitOffset: 2,
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:  &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount: 2,
 						},
 					},
 				}, {
@@ -224,6 +268,33 @@ func TestCreateTunnel(t *testing.T) {
 					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
 					Action: &fwdpb.ActionDesc_Update{
 						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount:  6,
+							BitOffset: 2,
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:  &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount: 2,
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
 							Type:    fwdpb.UpdateType_UPDATE_TYPE_SET,
 							Field:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
 							FieldId: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP}},
@@ -284,6 +355,33 @@ func TestCreateTunnel(t *testing.T) {
 							Field:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
 							FieldId: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE}},
 							Value:   []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount:  6,
+							BitOffset: 2,
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_COPY,
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS,
+								Instance: 1,
+							}},
+							FieldId:  &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS}},
+							BitCount: 2,
 						},
 					},
 				}, {
@@ -414,6 +512,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_L4_PORT_DST).WithBytes([]byte{0x12, 0xB5}, []byte{0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{0, 0, 0, 0}, []byte{0, 0, 0, 0}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{10, 0, 0, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(10).Build(),
 						},
 					},
 				}},
@@ -452,6 +551,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_L4_PORT_DST).WithBytes([]byte{0x12, 0xB5}, []byte{0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{0, 0, 0, 0}, []byte{0, 0, 0, 0}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{10, 0, 0, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(10).Build(),
 						},
 					},
 				}},
@@ -481,6 +581,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_L4_PORT_DST).WithBytes([]byte{0x12, 0xB5}, []byte{0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes(net.ParseIP("2001:db8::1"), ipV6ExactMask).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(net.ParseIP("2001:db8::2"), ipV6ExactMask).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(10).Build(),
 						},
 					},
 				}},
@@ -519,6 +620,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_L4_PORT_DST).WithBytes([]byte{0x12, 0xB5}, []byte{0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes(net.ParseIP("2001:db8::1"), ipV6ExactMask).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(net.ParseIP("2001:db8::2"), ipV6ExactMask).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(10).Build(),
 						},
 					},
 				}},
@@ -556,6 +658,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{47}, []byte{0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{10, 0, 0, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{20, 0, 0, 0}, []byte{255, 255, 255, 0}).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(5).Build(),
 						},
 					},
 				}},
@@ -584,6 +687,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{47}, []byte{0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{10, 0, 0, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{20, 0, 0, 0}, []byte{255, 255, 255, 0}).Build(),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(5).Build(),
 						},
 					},
 				}},
@@ -665,6 +769,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{4}, []byte{0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{192, 168, 1, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{192, 168, 1, 2}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(0).Build(),
 							},
 						},
 					}},
@@ -689,6 +794,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{41}, []byte{0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{192, 168, 1, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{192, 168, 1, 2}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(0).Build(),
 							},
 						},
 					}},
@@ -715,6 +821,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{4}, []byte{0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{192, 168, 1, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{192, 168, 1, 2}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(0).Build(),
 							},
 						},
 					}},
@@ -732,6 +839,7 @@ func TestTunnelTermTableEntry(t *testing.T) {
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).WithBytes([]byte{41}, []byte{0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC).WithBytes([]byte{192, 168, 1, 1}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
 								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte{192, 168, 1, 2}, []byte{0xFF, 0xFF, 0xFF, 0xFF}).Build(),
+								fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(0).Build(),
 							},
 						},
 					}},
@@ -1773,6 +1881,351 @@ func TestVXLANUDPSportModesAndSetTunnelAttribute(t *testing.T) {
 	}
 	if got := sendAndGetSport(); got != 1234 {
 		t.Fatalf("USER_DEFINED static 1234 srcPort = %d, want 1234", got)
+	}
+}
+
+func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
+	ctx := context.Background()
+	must := func(err error, msg string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", msg, err)
+		}
+	}
+	serialize := func(computeCsum bool, ls ...gopacket.SerializableLayer) []byte {
+		t.Helper()
+		buf := gopacket.NewSerializeBuffer()
+		must(gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: computeCsum}, ls...), "SerializeLayers")
+		return buf.Bytes()
+	}
+
+	// 1. Validation, underlay VrId match, SetTunnelAttribute term reprogram + atomic rollback.
+	dplane := &fakeSwitchDataplane{}
+	c, _, stopFn := newTestTunnel(t, dplane)
+	defer stopFn()
+
+	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		EncapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL.Enum(), EncapDscpVal: proto.Uint32(64),
+	}); errdiff.Check(err, "InvalidArgument") != "" {
+		t.Fatalf("CreateTunnel(dscp=64) got err %v, want InvalidArgument", err)
+	}
+	vniEncapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI.Enum()})
+	must(err, "CreateTunnelMap(VRF_TO_VNI)")
+	_, err = c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		EncapEcnMode: saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED.Enum(), EncapMappers: []uint64{vniEncapMap.Oid},
+	})
+	must(err, "CreateTunnel(USER_DEFINED ECN with non-ECN VNI mapper)")
+	ecnEncapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_OECN_TO_UECN.Enum()})
+	must(err, "CreateTunnelMap(OECN_TO_UECN)")
+	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		EncapEcnMode: saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED.Enum(), EncapMappers: []uint64{vniEncapMap.Oid, ecnEncapMap.Oid},
+	}); errdiff.Check(err, "Unimplemented") != "" {
+		t.Fatalf("CreateTunnel(USER_DEFINED ECN with ECN mapper) got err %v, want Unimplemented", err)
+	}
+
+	ipinipTun, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_IPINIP.Enum(), UnderlayInterface: proto.Uint64(10),
+		DecapTtlMode: saipb.TunnelTtlMode_TUNNEL_TTL_MODE_PIPE_MODEL.Enum(), DecapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL.Enum(),
+	})
+	must(err, "CreateTunnel(ipinip)")
+	if _, err := c.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{Oid: ipinipTun.Oid, EncapDscpVal: proto.Uint32(64)}); errdiff.Check(err, "InvalidArgument") != "" {
+		t.Fatalf("SetTunnelAttribute(dscp=64) got err %v, want InvalidArgument", err)
+	}
+
+	dplane.gotEntryAddReqs = nil
+	_, err = c.CreateTunnelTermTableEntry(ctx, &saipb.CreateTunnelTermTableEntryRequest{
+		TunnelType: saipb.TunnelType_TUNNEL_TYPE_IPINIP.Enum(), Type: saipb.TunnelTermTableEntryType_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP.Enum(),
+		DstIp: []byte{20, 20, 20, 2}, VrId: proto.Uint64(5), ActionTunnelId: proto.Uint64(ipinipTun.Oid),
+	})
+	must(err, "CreateTunnelTermTableEntry(ipinip)")
+	var sawUnderlayVRFMatch bool
+	for _, f := range dplane.gotEntryAddReqs[0].GetEntryDesc().GetFlow().GetFields() {
+		if f.GetFieldId().GetField().GetFieldNum() == fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF && binary.BigEndian.Uint64(f.GetBytes()) == 5 {
+			sawUnderlayVRFMatch = true
+		}
+	}
+	if !sawUnderlayVRFMatch {
+		t.Fatalf("IPinIP term entry missing underlayVR=5 match")
+	}
+
+	// SetTunnelAttribute reprograms TunnelEncap + both IPinIP (v4/v6) tunTermTable entries.
+	dplane.gotEntryAddReqs = nil
+	_, err = c.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{
+		Oid: ipinipTun.Oid, DecapTtlMode: saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNIFORM_MODEL.Enum(), DecapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL.Enum(),
+	})
+	must(err, "SetTunnelAttribute(decap uniform)")
+	if len(dplane.gotEntryAddReqs) < 3 {
+		t.Fatalf("expected TunnelEncap + 2 IPinIP tunTermTable reprogram adds, got %d", len(dplane.gotEntryAddReqs))
+	}
+
+	// Mid-way failure rolls back TunnelEncap + prior tunTermTable entries and leaves attrmgr unchanged.
+	dplane.gotEntryAddReqs, dplane.addErrCount, dplane.addErrOnCall = nil, 0, 3
+	if _, err := c.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{
+		Oid: ipinipTun.Oid, DecapTtlMode: saipb.TunnelTtlMode_TUNNEL_TTL_MODE_PIPE_MODEL.Enum(), DecapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL.Enum(),
+	}); err == nil {
+		t.Fatalf("expected SetTunnelAttribute error on injected TableEntryAdd failure")
+	}
+	dplane.addErrOnCall = 0
+	if n := len(dplane.gotEntryAddReqs); n != 4 ||
+		dplane.gotEntryAddReqs[n-2].GetTableId().GetObjectId().GetId() != tunTermTable ||
+		dplane.gotEntryAddReqs[n-1].GetTableId().GetObjectId().GetId() != TunnelEncap {
+		t.Fatalf("expected rollback adds (new encap, new term0, old term0, old encap), got %d reqs", n)
+	}
+	gotAttrs, err := c.GetTunnelAttribute(ctx, &saipb.GetTunnelAttributeRequest{
+		Oid: ipinipTun.Oid, AttrType: []saipb.TunnelAttr{saipb.TunnelAttr_TUNNEL_ATTR_DECAP_TTL_MODE, saipb.TunnelAttr_TUNNEL_ATTR_DECAP_DSCP_MODE},
+	})
+	must(err, "GetTunnelAttribute")
+	if gotAttrs.GetAttr().GetDecapTtlMode() != saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNIFORM_MODEL ||
+		gotAttrs.GetAttr().GetDecapDscpMode() != saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL {
+		t.Fatalf("failed SetTunnelAttribute leaked attributes: got %v", gotAttrs.GetAttr())
+	}
+
+	// 2. End-to-end packet tests on real forwarding engine: Encap QoS, Decap ECN/DSCP/TTL, ARP guard, VrId match.
+	rmgr := attrmgr.New()
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(rmgr.Interceptor))
+	srv, err := New(ctx, rmgr, grpcSrv, &dplaneopts.Options{PortType: fwdpb.PortType_PORT_TYPE_FAKE})
+	must(err, "saiserver.New")
+	fwdCtx, err := srv.FindContext(&fwdpb.ContextId{Id: srv.ID()})
+	must(err, "FindContext")
+	portMgr := &capturingFakePortMgr{}
+	fwdCtx.FakePortManager = portMgr
+	t.Cleanup(portMgr.Close)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err, "net.Listen")
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	must(err, "grpc.NewClient")
+	t.Cleanup(func() { _ = conn.Close() })
+
+	swClient, portClient, vrClient := saipb.NewSwitchClient(conn), saipb.NewPortClient(conn), saipb.NewVirtualRouterClient(conn)
+	rifClient, tunClient, nhClient := saipb.NewRouterInterfaceClient(conn), saipb.NewTunnelClient(conn), saipb.NewNextHopClient(conn)
+	routeClient, neighClient := saipb.NewRouteClient(conn), saipb.NewNeighborClient(conn)
+
+	p1MAC := net.HardwareAddr{0x02, 0x00, 0x01, 0x01, 0x01, 0x01}
+	p2MAC := net.HardwareAddr{0x02, 0x00, 0x02, 0x02, 0x02, 0x02}
+	ateMAC := net.HardwareAddr{0x02, 0x00, 0xaa, 0x00, 0x00, 0x01}
+	nhMAC := net.HardwareAddr{0x02, 0x00, 0xbb, 0x00, 0x00, 0x02}
+	tunMAC := net.HardwareAddr{0x02, 0x00, 0xaa, 0xbb, 0xcc, 0xdd}
+
+	swResp, err := swClient.CreateSwitch(ctx, &saipb.CreateSwitchRequest{InitSwitch: proto.Bool(true)})
+	must(err, "CreateSwitch")
+	_, err = srv.TableEntryAdd(ctx, &fwdpb.TableEntryAddRequest{
+		ContextId: &fwdpb.ContextId{Id: srv.ID()}, TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: MyMacTable}},
+		EntryDesc: &fwdpb.EntryDesc{Entry: &fwdpb.EntryDesc_Flow{Flow: &fwdpb.FlowEntryDesc{
+			Bank: 0, Priority: 1, Fields: []*fwdpb.PacketFieldMaskedBytes{
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).WithBytes(p1MAC, net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}).Build(),
+			},
+		}}},
+		Actions: getL3Pipeline(false),
+	})
+	must(err, "TableEntryAdd(MyMacTable)")
+	swAttr, err := swClient.GetSwitchAttribute(ctx, &saipb.GetSwitchAttributeRequest{Oid: swResp.Oid, AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID}})
+	must(err, "GetSwitchAttribute")
+	defaultVR := swAttr.GetAttr().GetDefaultVirtualRouterId()
+
+	p1Resp, err := portClient.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{1}, AdminState: proto.Bool(true)})
+	must(err, "CreatePort(1)")
+	p2Resp, err := portClient.CreatePort(ctx, &saipb.CreatePortRequest{Switch: swResp.Oid, HwLaneList: []uint32{2}, AdminState: proto.Bool(true)})
+	must(err, "CreatePort(2)")
+	overlayVRResp, err := vrClient.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	must(err, "CreateVirtualRouter(overlay)")
+	wrongUnderlayVRResp, err := vrClient.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	must(err, "CreateVirtualRouter(wrong)")
+
+	_, err = rifClient.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(), PortId: proto.Uint64(p1Resp.Oid), VirtualRouterId: proto.Uint64(defaultVR), SrcMacAddress: p1MAC})
+	must(err, "CreateRouterInterface(p1)")
+	p2RifResp, err := rifClient.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{Switch: swResp.Oid, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(), PortId: proto.Uint64(p2Resp.Oid), VirtualRouterId: proto.Uint64(defaultVR), SrcMacAddress: p2MAC})
+	must(err, "CreateRouterInterface(p2)")
+
+	addRoute := func(vr uint64, dst string, nh uint64) {
+		t.Helper()
+		_, err := routeClient.CreateRouteEntry(ctx, &saipb.CreateRouteEntryRequest{
+			Entry:        &saipb.RouteEntry{SwitchId: swResp.Oid, VrId: vr, Destination: &saipb.IpPrefix{Addr: net.ParseIP(dst).To4(), Mask: []byte{0xff, 0xff, 0xff, 0xff}}},
+			PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(), NextHopId: proto.Uint64(nh),
+		})
+		must(err, "CreateRouteEntry("+dst+")")
+	}
+	for _, ip := range []string{"20.20.20.2", "198.51.100.10"} {
+		_, err := neighClient.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: &saipb.NeighborEntry{SwitchId: swResp.Oid, RifId: p2RifResp.Oid, IpAddress: net.ParseIP(ip).To4()}, DstMacAddress: nhMAC,
+		})
+		must(err, "CreateNeighborEntry("+ip+")")
+	}
+	decapNH, err := nhClient.CreateNextHop(ctx, &saipb.CreateNextHopRequest{Switch: swResp.Oid, Type: saipb.NextHopType_NEXT_HOP_TYPE_IP.Enum(), RouterInterfaceId: proto.Uint64(p2RifResp.Oid), Ip: net.ParseIP("198.51.100.10").To4()})
+	must(err, "CreateNextHop(decap)")
+	addRoute(overlayVRResp.Oid, "198.51.100.10", decapNH.Oid)
+
+	addEncapTunnel := func(dst string, vni uint32, dscpMode saipb.TunnelDscpMode, dscpVal uint32, ecnMode saipb.TunnelEncapEcnMode) uint64 {
+		t.Helper()
+		tun, err := tunClient.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+			Switch: swResp.Oid, Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(p2RifResp.Oid),
+			EncapSrcIp: net.ParseIP("10.10.10.1").To4(), EncapDscpMode: dscpMode.Enum(), EncapDscpVal: proto.Uint32(dscpVal), EncapEcnMode: ecnMode.Enum(),
+		})
+		must(err, "CreateTunnel(encap)")
+		nh, err := nhClient.CreateNextHop(ctx, &saipb.CreateNextHopRequest{
+			Switch: swResp.Oid, Type: saipb.NextHopType_NEXT_HOP_TYPE_TUNNEL_ENCAP.Enum(), TunnelId: proto.Uint64(tun.Oid),
+			Ip: net.ParseIP("20.20.20.2").To4(), TunnelVni: proto.Uint32(vni), TunnelMac: tunMAC,
+		})
+		must(err, "CreateNextHop(encap)")
+		addRoute(defaultVR, dst, nh.Oid)
+		return tun.Oid
+	}
+	encapTunOID := addEncapTunnel("198.51.100.2", 5000, saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL, 0, saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_STANDARD)
+	addEncapTunnel("198.51.100.3", 5001, saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL, 10, saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED)
+
+	port2 := portMgr.ports["2"]
+	sendRaw := func(raw []byte) ([]byte, bool) {
+		t.Helper()
+		must(srv.InjectPacket(&fwdpb.ContextId{Id: srv.ID()}, &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(p1Resp.Oid)}},
+			fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, raw, nil, false, fwdpb.PortAction_PORT_ACTION_INPUT), "InjectPacket")
+		select {
+		case out := <-port2.txCh:
+			return out, true
+		case <-time.After(150 * time.Millisecond):
+			return nil, false
+		}
+	}
+	ipv4Frame := func(dst string, tos, ttl uint8) []byte {
+		ipL := &layers.IPv4{Version: 4, TOS: tos, TTL: ttl, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP("192.0.2.2").To4(), DstIP: net.ParseIP(dst).To4()}
+		udpL := &layers.UDP{SrcPort: 1111, DstPort: 2222}
+		must(udpL.SetNetworkLayerForChecksum(ipL), "checksum")
+		return serialize(true, &layers.Ethernet{SrcMAC: ateMAC, DstMAC: p1MAC, EthernetType: layers.EthernetTypeIPv4}, ipL, udpL, gopacket.Payload([]byte("qos")))
+	}
+	wrapVXLAN := func(dst string, outerTOS, outerTTL uint8, inner []byte) []byte {
+		ipL := &layers.IPv4{Version: 4, TOS: outerTOS, TTL: outerTTL, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP("10.10.10.1").To4(), DstIP: net.ParseIP(dst).To4()}
+		udpL := &layers.UDP{SrcPort: 50000, DstPort: vxlan.DefaultPort}
+		must(udpL.SetNetworkLayerForChecksum(ipL), "outer checksum")
+		return serialize(true, &layers.Ethernet{SrcMAC: ateMAC, DstMAC: p1MAC, EthernetType: layers.EthernetTypeIPv4}, ipL, udpL, &layers.VXLAN{ValidIDFlag: true, VNI: 6000}, gopacket.Payload(inner))
+	}
+	checkEncap := func(name, dst string, wantOuterTOS, wantInnerTOS uint8) {
+		t.Helper()
+		out, ok := sendRaw(ipv4Frame(dst, 0xba, 64))
+		if !ok {
+			t.Fatalf("%s: expected VXLAN packet", name)
+		}
+		pkt := gopacket.NewPacket(out, layers.LayerTypeEthernet, gopacket.Default)
+		if got := pkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4).TOS; got != wantOuterTOS {
+			t.Fatalf("%s: outer TOS = 0x%02x, want 0x%02x", name, got, wantOuterTOS)
+		}
+		if wantInnerTOS != 0 {
+			in := gopacket.NewPacket(pkt.Layer(layers.LayerTypeVXLAN).(*layers.VXLAN).LayerPayload(), layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+			if in.TOS != wantInnerTOS {
+				t.Fatalf("%s: inner TOS = 0x%02x, want 0x%02x", name, in.TOS, wantInnerTOS)
+			}
+		}
+	}
+
+	// Encap QoS: UNIFORM+STANDARD, live update to PIPE DSCP=10, and USER_DEFINED ECN.
+	checkEncap("UNIFORM+STANDARD", "198.51.100.2", 0xba, 0)
+	_, err = tunClient.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{
+		Oid: encapTunOID, EncapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL.Enum(), EncapDscpVal: proto.Uint32(10),
+	})
+	must(err, "SetTunnelAttribute(PIPE DSCP)")
+	checkEncap("PIPE+STANDARD", "198.51.100.2", 0x2a, 0xba)
+	checkEncap("PIPE+USER_DEFINED_ECN", "198.51.100.3", 0x28, 0)
+
+	// Decap setup: TunnelMap + STANDARD ECN (PIPE DSCP/TTL) and COPY_FROM_OUTER ECN (UNSPECIFIED -> UNIFORM).
+	mapResp, err := tunClient.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Switch: swResp.Oid, Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID.Enum()})
+	must(err, "CreateTunnelMap")
+	_, err = tunClient.CreateTunnelMapEntry(ctx, &saipb.CreateTunnelMapEntryRequest{Switch: swResp.Oid, TunnelMap: proto.Uint64(mapResp.Oid), VniIdKey: proto.Uint32(6000), VirtualRouterIdValue: proto.Uint64(overlayVRResp.Oid)})
+	must(err, "CreateTunnelMapEntry")
+
+	decapTun, err := tunClient.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Switch: swResp.Oid, Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(p2RifResp.Oid), DecapMappers: []uint64{mapResp.Oid},
+		DecapEcnMode: saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_STANDARD.Enum(), DecapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL.Enum(), DecapTtlMode: saipb.TunnelTtlMode_TUNNEL_TTL_MODE_PIPE_MODEL.Enum(),
+	})
+	must(err, "CreateTunnel(decap)")
+	termResp, err := tunClient.CreateTunnelTermTableEntry(ctx, &saipb.CreateTunnelTermTableEntryRequest{
+		Switch: swResp.Oid, Type: saipb.TunnelTermTableEntryType_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP.Enum(), TunnelType: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(),
+		DstIp: net.ParseIP("20.20.20.99").To4(), VrId: proto.Uint64(defaultVR), ActionTunnelId: proto.Uint64(decapTun.Oid),
+	})
+	must(err, "CreateTunnelTermTableEntry(decap)")
+	copyEcnTun, err := tunClient.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Switch: swResp.Oid, Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(p2RifResp.Oid), DecapMappers: []uint64{mapResp.Oid},
+		DecapEcnMode: saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_COPY_FROM_OUTER.Enum(),
+	})
+	must(err, "CreateTunnel(copyEcn)")
+	_, err = tunClient.CreateTunnelTermTableEntry(ctx, &saipb.CreateTunnelTermTableEntryRequest{
+		Switch: swResp.Oid, Type: saipb.TunnelTermTableEntryType_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP.Enum(), TunnelType: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(),
+		DstIp: net.ParseIP("20.20.20.100").To4(), VrId: proto.Uint64(defaultVR), ActionTunnelId: proto.Uint64(copyEcnTun.Oid),
+	})
+	must(err, "CreateTunnelTermTableEntry(copyEcn)")
+
+	for _, tc := range []struct {
+		name                      string
+		dst                       string
+		outerTOS, innerTOS        uint8
+		wantDrop                  bool
+		wantTOS, wantTTL          uint8
+		switchDecapToUniformFirst bool
+	}{
+		{name: "RFC6040 CE+NotECT drop", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xb8, wantDrop: true},
+		{name: "RFC6040 CE+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xba, wantTOS: 0xbb, wantTTL: 63},
+		{name: "RFC6040 ECT1+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x29, innerTOS: 0xba, wantTOS: 0xb9, wantTTL: 63},
+		{name: "live UNIFORM decap", dst: "20.20.20.99", outerTOS: 0x28, innerTOS: 0xba, wantTOS: 0x2a, wantTTL: 49, switchDecapToUniformFirst: true},
+		{name: "COPY_FROM_OUTER+default UNIFORM", dst: "20.20.20.100", outerTOS: 0x2b, innerTOS: 0xb8, wantTOS: 0x2b, wantTTL: 49},
+	} {
+		if tc.switchDecapToUniformFirst {
+			_, err = tunClient.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{
+				Oid: decapTun.Oid, DecapTtlMode: saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNIFORM_MODEL.Enum(), DecapDscpMode: saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL.Enum(),
+			})
+			must(err, "SetTunnelAttribute(decap UNIFORM)")
+		}
+		out, ok := sendRaw(wrapVXLAN(tc.dst, tc.outerTOS, 50, ipv4Frame("198.51.100.10", tc.innerTOS, 64)))
+		if ok == tc.wantDrop {
+			t.Fatalf("%s: got delivered=%v, want drop=%v", tc.name, ok, tc.wantDrop)
+		}
+		if !tc.wantDrop {
+			ip := gopacket.NewPacket(out, layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+			if ip.TOS != tc.wantTOS || ip.TTL != tc.wantTTL {
+				t.Fatalf("%s: got TOS=0x%02x TTL=%d, want TOS=0x%02x TTL=%d", tc.name, ip.TOS, ip.TTL, tc.wantTOS, tc.wantTTL)
+			}
+		}
+	}
+
+	// Non-IP inner frame (ARP-over-VXLAN) with outer CE=0x03 passes guard tables and traps to CPU.
+	_, err = saipb.NewHostifClient(conn).CreateHostifTrap(ctx, &saipb.CreateHostifTrapRequest{
+		Switch: swResp.Oid, TrapType: saipb.HostifTrapType_HOSTIF_TRAP_TYPE_ARP_REQUEST.Enum(), PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+	})
+	must(err, "CreateHostifTrap(ARP)")
+	cpuCh := make(chan []byte, 4)
+	fwdCtx.Lock()
+	err = fwdCtx.SetCPUPortSink(func(po *pktiopb.PacketOut) error { cpuCh <- slices.Clone(po.GetPacket().GetFrame()); return nil }, func() {})
+	fwdCtx.Unlock()
+	must(err, "SetCPUPortSink")
+
+	innerARP := serialize(false,
+		&layers.Ethernet{SrcMAC: ateMAC, DstMAC: net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, EthernetType: layers.EthernetTypeARP},
+		&layers.ARP{AddrType: layers.LinkTypeEthernet, Protocol: layers.EthernetTypeIPv4, HwAddressSize: 6, ProtAddressSize: 4, Operation: layers.ARPRequest,
+			SourceHwAddress: ateMAC, SourceProtAddress: net.ParseIP("192.0.2.2").To4(), DstHwAddress: make([]byte, 6), DstProtAddress: net.ParseIP("192.0.2.1").To4()},
+	)
+	must(srv.InjectPacket(&fwdpb.ContextId{Id: srv.ID()}, &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(p1Resp.Oid)}},
+		fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, wrapVXLAN("20.20.20.99", 0x03, 50, innerARP), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT), "InjectPacket(ARP)")
+	select {
+	case punted := <-cpuCh:
+		arpL, ok := gopacket.NewPacket(punted, layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeARP).(*layers.ARP)
+		if !ok || !net.IP(arpL.SourceProtAddress).Equal(net.ParseIP("192.0.2.2").To4()) {
+			t.Fatalf("unexpected punted ARP frame: ok=%v", ok)
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatalf("expected decapped ARP-over-VXLAN frame on CPU trap sink")
+	}
+
+	// Negative underlay VrId isolation: term entry in wrongUnderlayVR does not match defaultVR traffic.
+	_, err = tunClient.RemoveTunnelTermTableEntry(ctx, &saipb.RemoveTunnelTermTableEntryRequest{Oid: termResp.Oid})
+	must(err, "RemoveTunnelTermTableEntry")
+	_, err = tunClient.CreateTunnelTermTableEntry(ctx, &saipb.CreateTunnelTermTableEntryRequest{
+		Switch: swResp.Oid, Type: saipb.TunnelTermTableEntryType_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP.Enum(), TunnelType: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(),
+		DstIp: net.ParseIP("20.20.20.99").To4(), VrId: proto.Uint64(wrongUnderlayVRResp.Oid), ActionTunnelId: proto.Uint64(decapTun.Oid),
+	})
+	must(err, "CreateTunnelTermTableEntry(wrong VR)")
+	if _, ok := sendRaw(wrapVXLAN("20.20.20.99", 0x28, 50, ipv4Frame("198.51.100.10", 0xba, 64))); ok {
+		t.Fatalf("expected packet in defaultVR not to match wrongUnderlayVR term entry")
 	}
 }
 
