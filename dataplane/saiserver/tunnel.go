@@ -61,13 +61,14 @@ type tunnel struct {
 	mgr       *attrmgr.AttrMgr
 	dataplane switchDataplaneAPI
 
-	mu         sync.Mutex
-	tunnelMaps map[uint64]saipb.TunnelMapType
-	mapEntries map[uint64]map[uint64]*saipb.CreateTunnelMapEntryRequest // mapOID -> entryOID -> req
-	entryToMap map[uint64]uint64                                         // entryOID -> mapOID
-	mapTunnels map[uint64]map[uint64]struct{}                            // mapOID -> tunnelOID -> struct{}{}
-	termKeys   map[string]uint64                                         // canonical flow key -> termOID
-	tunnels    map[uint64]struct{}
+	mu          sync.Mutex
+	tunnelMaps  map[uint64]saipb.TunnelMapType
+	mapEntries  map[uint64]map[uint64]*saipb.CreateTunnelMapEntryRequest // mapOID -> entryOID -> req
+	entryToMap  map[uint64]uint64                                        // entryOID -> mapOID
+	mapTunnels  map[uint64]map[uint64]struct{}                           // mapOID -> tunnelOID -> struct{}{}
+	termKeys    map[string]uint64                                        // canonical flow key -> termOID
+	tunnels     map[uint64]struct{}
+	termEntries map[uint64]*saipb.CreateTunnelTermTableEntryRequest // termOID -> req
 }
 
 func vniToBytes(vni uint32) []byte {
@@ -76,14 +77,15 @@ func vniToBytes(vni uint32) []byte {
 
 func newTunnel(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server) *tunnel {
 	t := &tunnel{
-		mgr:        mgr,
-		dataplane:  dataplane,
-		tunnelMaps: make(map[uint64]saipb.TunnelMapType),
-		mapEntries: make(map[uint64]map[uint64]*saipb.CreateTunnelMapEntryRequest),
-		entryToMap: make(map[uint64]uint64),
-		mapTunnels: make(map[uint64]map[uint64]struct{}),
-		termKeys:   make(map[string]uint64),
-		tunnels:    make(map[uint64]struct{}),
+		mgr:         mgr,
+		dataplane:   dataplane,
+		tunnelMaps:  make(map[uint64]saipb.TunnelMapType),
+		mapEntries:  make(map[uint64]map[uint64]*saipb.CreateTunnelMapEntryRequest),
+		entryToMap:  make(map[uint64]uint64),
+		mapTunnels:  make(map[uint64]map[uint64]struct{}),
+		termKeys:    make(map[string]uint64),
+		tunnels:     make(map[uint64]struct{}),
+		termEntries: make(map[uint64]*saipb.CreateTunnelTermTableEntryRequest),
 	}
 	saipb.RegisterTunnelServer(s, t)
 	return t
@@ -101,11 +103,15 @@ func (t *tunnel) Reset() {
 	t.mapTunnels = make(map[uint64]map[uint64]struct{})
 	t.termKeys = make(map[string]uint64)
 	t.tunnels = make(map[uint64]struct{})
+	t.termEntries = make(map[uint64]*saipb.CreateTunnelTermTableEntryRequest)
 }
 
-func validateTunnelParams(ttlVal *uint32, sport *uint32, sportMask *uint32) error {
+func validateTunnelParams(ttlVal, dscpVal, sport, sportMask *uint32) error {
 	if ttlVal != nil && *ttlVal > 255 {
 		return status.Errorf(codes.InvalidArgument, "encap_ttl_val %d exceeds 255", *ttlVal)
+	}
+	if dscpVal != nil && *dscpVal > 63 {
+		return status.Errorf(codes.InvalidArgument, "encap_dscp_val %d exceeds 63", *dscpVal)
 	}
 	if sport != nil && *sport > 65535 {
 		return status.Errorf(codes.InvalidArgument, "vxlan_udp_sport %d exceeds 65535", *sport)
@@ -125,16 +131,27 @@ func vxlanSportConfigFromReq(req *saipb.CreateTunnelRequest) uint32 {
 	}
 }
 
+// buildTunnelEncapEntry constructs the TunnelEncap forwarding table entry for the given tunnel.
 func (t *tunnel) buildTunnelEncapEntry(id uint64, req *saipb.CreateTunnelRequest) *fwdpb.TableEntryAddRequest {
 	tunType := req.GetType()
 	actions := []*fwdpb.ActionDesc{}
 
-	// TODO: Support parsing QOS into ECN and DSCP bits separately.
-	ecnMode := req.GetEncapEcnMode()
-	dscpMode := req.GetEncapDscpMode()
-	if ecnMode == saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_STANDARD && dscpMode == saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL { // Copy the QOS bits from the inner IP header.
+	switch req.GetEncapDscpMode() {
+	case saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNSPECIFIED, saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL:
 		actions = append(actions, fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
-			WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithFieldSrcInstance(1)).Build())
+			WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithFieldSrcInstance(1).WithBitOp(6, 2)).Build())
+	case saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_PIPE_MODEL:
+		dscp := uint8(req.GetEncapDscpVal()) & 0x3F
+		actions = append(actions, fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+			WithBitOp(6, 2).WithValue([]byte{dscp})).Build())
+	}
+
+	switch req.GetEncapEcnMode() {
+	case saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_UNSPECIFIED, saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_STANDARD:
+		actions = append(actions, fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+			WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithFieldSrcInstance(1).WithBitOp(2, 0)).Build())
+	case saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED:
+		// User-defined mode leaves outer ECN unmodified unless mapped.
 	}
 
 	ttlMode := req.GetEncapTtlMode()
@@ -192,12 +209,21 @@ func (t *tunnel) CreateTunnel(ctx context.Context, req *saipb.CreateTunnelReques
 	if !slices.Contains(supportedTypes, tunType) {
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported tunnel type: %v", tunType)
 	}
-	if err := validateTunnelParams(req.EncapTtlVal, req.VxlanUdpSport, req.VxlanUdpSportMask); err != nil {
+	if err := validateTunnelParams(req.EncapTtlVal, req.EncapDscpVal, req.VxlanUdpSport, req.VxlanUdpSportMask); err != nil {
 		return nil, err
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	if req.GetEncapEcnMode() == saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED {
+		for _, mapID := range req.GetEncapMappers() {
+			switch t.tunnelMaps[mapID] {
+			case saipb.TunnelMapType_TUNNEL_MAP_TYPE_OECN_TO_UECN, saipb.TunnelMapType_TUNNEL_MAP_TYPE_UECN_OECN_TO_OECN:
+				return nil, status.Errorf(codes.Unimplemented, "encap ECN mappers with USER_DEFINED mode are not supported")
+			}
+		}
+	}
 
 	uniqueMapIDs := slices.Clone(req.GetDecapMappers())
 	slices.Sort(uniqueMapIDs)
@@ -340,7 +366,7 @@ func (t *tunnel) RemoveTunnel(ctx context.Context, req *saipb.RemoveTunnelReques
 }
 
 func (t *tunnel) SetTunnelAttribute(ctx context.Context, req *saipb.SetTunnelAttributeRequest) (*saipb.SetTunnelAttributeResponse, error) {
-	if err := validateTunnelParams(req.EncapTtlVal, req.VxlanUdpSport, req.VxlanUdpSportMask); err != nil {
+	if err := validateTunnelParams(req.EncapTtlVal, req.EncapDscpVal, req.VxlanUdpSport, req.VxlanUdpSportMask); err != nil {
 		return nil, err
 	}
 
@@ -358,11 +384,25 @@ func (t *tunnel) SetTunnelAttribute(ctx context.Context, req *saipb.SetTunnelAtt
 		return nil, status.Errorf(codes.NotFound, "tunnel %d not found", req.GetOid())
 	}
 
+	oldTunReq := proto.Clone(tunReq).(*saipb.CreateTunnelRequest)
+
 	if req.EncapTtlMode != nil {
 		tunReq.EncapTtlMode = req.EncapTtlMode
 	}
 	if req.EncapTtlVal != nil {
 		tunReq.EncapTtlVal = req.EncapTtlVal
+	}
+	if req.EncapDscpMode != nil {
+		tunReq.EncapDscpMode = req.EncapDscpMode
+	}
+	if req.EncapDscpVal != nil {
+		tunReq.EncapDscpVal = req.EncapDscpVal
+	}
+	if req.DecapTtlMode != nil {
+		tunReq.DecapTtlMode = req.DecapTtlMode
+	}
+	if req.DecapDscpMode != nil {
+		tunReq.DecapDscpMode = req.DecapDscpMode
 	}
 	if req.VxlanUdpSportMode != nil {
 		tunReq.VxlanUdpSportMode = req.VxlanUdpSportMode
@@ -374,9 +414,78 @@ func (t *tunnel) SetTunnelAttribute(ctx context.Context, req *saipb.SetTunnelAtt
 		tunReq.VxlanUdpSportMask = req.VxlanUdpSportMask
 	}
 
-	entry := t.buildTunnelEncapEntry(req.GetOid(), tunReq)
-	if _, err := t.dataplane.TableEntryAdd(ctx, entry); err != nil {
+	oldEncapEntry := t.buildTunnelEncapEntry(req.GetOid(), oldTunReq)
+	newEncapEntry := t.buildTunnelEncapEntry(req.GetOid(), tunReq)
+
+	var oldTermReqs, newTermReqs []*fwdpb.TableEntryAddRequest
+	if req.DecapTtlMode != nil || req.DecapDscpMode != nil {
+		termOIDs := make([]uint64, 0, len(t.termEntries))
+		for termOID, termReq := range t.termEntries {
+			if termReq.GetActionTunnelId() == req.GetOid() {
+				termOIDs = append(termOIDs, termOID)
+			}
+		}
+		slices.Sort(termOIDs)
+		for _, termOID := range termOIDs {
+			termReq := t.termEntries[termOID]
+			fieldSets, headerID, err := termFieldSetsFromReq(termReq)
+			if err != nil {
+				return nil, err
+			}
+			prio, err := termEntryPriority(termReq)
+			if err != nil {
+				return nil, err
+			}
+			oldActions, err := t.buildTunnelTermActions(termReq, headerID, oldTunReq)
+			if err != nil {
+				return nil, err
+			}
+			newActions, err := t.buildTunnelTermActions(termReq, headerID, tunReq)
+			if err != nil {
+				return nil, err
+			}
+			for _, fs := range fieldSets {
+				oldTermReqs = append(oldTermReqs, &fwdpb.TableEntryAddRequest{
+					ContextId: &fwdpb.ContextId{Id: t.dataplane.ID()},
+					TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: tunTermTable}},
+					EntryDesc: &fwdpb.EntryDesc{Entry: &fwdpb.EntryDesc_Flow{
+						Flow: &fwdpb.FlowEntryDesc{
+							Id:       uint32(termOID),
+							Priority: prio,
+							Bank:     0,
+							Fields:   fs,
+						},
+					}},
+					Actions: oldActions,
+				})
+				newTermReqs = append(newTermReqs, &fwdpb.TableEntryAddRequest{
+					ContextId: &fwdpb.ContextId{Id: t.dataplane.ID()},
+					TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: tunTermTable}},
+					EntryDesc: &fwdpb.EntryDesc{Entry: &fwdpb.EntryDesc_Flow{
+						Flow: &fwdpb.FlowEntryDesc{
+							Id:       uint32(termOID),
+							Priority: prio,
+							Bank:     0,
+							Fields:   fs,
+						},
+					}},
+					Actions: newActions,
+				})
+			}
+		}
+	}
+
+	if _, err := t.dataplane.TableEntryAdd(ctx, newEncapEntry); err != nil {
 		return nil, err
+	}
+	for i, tReq := range newTermReqs {
+		if _, err := t.dataplane.TableEntryAdd(ctx, tReq); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				_, _ = t.dataplane.TableEntryAdd(ctx, oldTermReqs[j])
+			}
+			_, _ = t.dataplane.TableEntryAdd(ctx, oldEncapEntry)
+			return nil, err
+		}
 	}
 	t.mgr.StoreAttributes(req.GetOid(), req)
 	return &saipb.SetTunnelAttributeResponse{}, nil
@@ -568,6 +677,9 @@ func termFieldSetsFromReq(req *saipb.CreateTunnelTermTableEntryRequest) ([][]*fw
 			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(maskBytes(dstIP, dstMask), dstMask).Build(),
 		}
 	}
+	if req.VrId != nil {
+		ipFields = append(ipFields, fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(req.GetVrId()).Build())
+	}
 
 	verField := fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION).
 		WithBytes([]byte{ipVer}, []byte{0xFF}).Build()
@@ -634,39 +746,41 @@ func canonicalFlowKey(priority uint32, fields []*fwdpb.PacketFieldMaskedBytes) s
 	return b.String()
 }
 
-// CreateTunnelTermTableEntry creates a tunnel termination table entry supporting IPinIP, GRE, and VXLAN tunnel types.
-func (t *tunnel) CreateTunnelTermTableEntry(ctx context.Context, req *saipb.CreateTunnelTermTableEntryRequest) (*saipb.CreateTunnelTermTableEntryResponse, error) {
-	if req.GetTunnelType() == saipb.TunnelType_TUNNEL_TYPE_VXLAN && req.GetActionTunnelId() == 0 {
-		return nil, status.Errorf(codes.InvalidArgument, "action_tunnel_id is required for VXLAN tunnel termination")
-	}
-
-	fieldSets, headerID, err := termFieldSetsFromReq(req)
-	if err != nil {
-		return nil, err
-	}
-
-	prio, err := termEntryPriority(req)
-	if err != nil {
-		return nil, err
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	for _, fs := range fieldSets {
-		k := canonicalFlowKey(prio, fs)
-		if _, exists := t.termKeys[k]; exists {
-			return nil, status.Errorf(codes.AlreadyExists, "duplicate tunnel term table entry")
-		}
-	}
-
-	id := t.mgr.NextID()
-
+func (t *tunnel) buildTunnelTermActions(req *saipb.CreateTunnelTermTableEntryRequest, headerID fwdpb.PacketHeaderId, overrideTunAttr *saipb.CreateTunnelRequest) ([]*fwdpb.ActionDesc, error) {
 	var actions []*fwdpb.ActionDesc
 	if req.GetActionTunnelId() != 0 {
 		actions = append(actions,
 			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TUNNEL_ID).WithUint64Value(req.GetActionTunnelId())).Build(),
 		)
+	}
+
+	tunAttr := overrideTunAttr
+	if tunAttr == nil && req.GetActionTunnelId() != 0 {
+		if _, ok := t.tunnels[req.GetActionTunnelId()]; ok {
+			candidate := &saipb.CreateTunnelRequest{}
+			if err := t.mgr.PopulateAllAttributes(fmt.Sprint(req.GetActionTunnelId()), candidate); err == nil && candidate.Type != nil {
+				tunAttr = candidate
+			}
+		}
+	}
+
+	// Apply decap TTL, DSCP, and ECN policies before stripping the outer IP header
+	// so outer IP is Instance 0 and inner IP is Instance 1.
+	if tunAttr != nil {
+		switch tunAttr.GetDecapTtlMode() {
+		case saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNSPECIFIED, saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNIFORM_MODEL:
+			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapTTLTable)).Build())
+		}
+		switch tunAttr.GetDecapDscpMode() {
+		case saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNSPECIFIED, saipb.TunnelDscpMode_TUNNEL_DSCP_MODE_UNIFORM_MODEL:
+			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapDSCPTable)).Build())
+		}
+		switch tunAttr.GetDecapEcnMode() {
+		case saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_COPY_FROM_OUTER:
+			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapECNCopyTable)).Build())
+		case saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_STANDARD, saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_UNSPECIFIED:
+			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapECNGuardTable)).Build())
+		}
 	}
 
 	switch req.GetTunnelType() {
@@ -748,6 +862,41 @@ func (t *tunnel) CreateTunnelTermTableEntry(ctx context.Context, req *saipb.Crea
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "invalid tunnel type: %v", req.GetTunnelType())
 	}
+	return actions, nil
+}
+
+// CreateTunnelTermTableEntry creates a tunnel termination table entry supporting IPinIP, GRE, and VXLAN tunnel types.
+func (t *tunnel) CreateTunnelTermTableEntry(ctx context.Context, req *saipb.CreateTunnelTermTableEntryRequest) (*saipb.CreateTunnelTermTableEntryResponse, error) {
+	if req.GetTunnelType() == saipb.TunnelType_TUNNEL_TYPE_VXLAN && req.GetActionTunnelId() == 0 {
+		return nil, status.Errorf(codes.InvalidArgument, "action_tunnel_id is required for VXLAN tunnel termination")
+	}
+
+	fieldSets, headerID, err := termFieldSetsFromReq(req)
+	if err != nil {
+		return nil, err
+	}
+
+	prio, err := termEntryPriority(req)
+	if err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for _, fs := range fieldSets {
+		k := canonicalFlowKey(prio, fs)
+		if _, exists := t.termKeys[k]; exists {
+			return nil, status.Errorf(codes.AlreadyExists, "duplicate tunnel term table entry")
+		}
+	}
+
+	id := t.mgr.NextID()
+
+	actions, err := t.buildTunnelTermActions(req, headerID, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	var addedReqs []*fwdpb.TableEntryRemoveRequest
 	for _, fs := range fieldSets {
@@ -781,6 +930,7 @@ func (t *tunnel) CreateTunnelTermTableEntry(ctx context.Context, req *saipb.Crea
 		k := canonicalFlowKey(prio, fs)
 		t.termKeys[k] = id
 	}
+	t.termEntries[id] = proto.Clone(req).(*saipb.CreateTunnelTermTableEntryRequest)
 
 	t.mgr.StoreAttributes(id, req)
 
@@ -826,6 +976,7 @@ func (t *tunnel) RemoveTunnelTermTableEntry(ctx context.Context, req *saipb.Remo
 		k := canonicalFlowKey(prio, fs)
 		delete(t.termKeys, k)
 	}
+	delete(t.termEntries, req.GetOid())
 
 	if err := errs.Err(); err != nil {
 		return nil, err
