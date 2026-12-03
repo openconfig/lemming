@@ -15,6 +15,9 @@
 package tap
 
 import (
+	"bytes"
+	"fmt"
+	"net"
 	"os"
 
 	"github.com/vishvananda/netlink"
@@ -24,24 +27,67 @@ import (
 	"github.com/openconfig/lemming/dataplane/standalone/pkthandler/pktiohandler"
 )
 
+var (
+	linkAdd             = netlink.LinkAdd
+	linkByName          = netlink.LinkByName
+	linkSetHardwareAddr = netlink.LinkSetHardwareAddr
+)
+
+func closeTapFds(fds []*os.File) {
+	for _, fd := range fds {
+		if fd != nil {
+			_ = fd.Close()
+		}
+	}
+}
+
 // New creates a new tap interface.
 func New(msg *pktiopb.HostPortControlMessage) (pktiohandler.PortIO, error) {
+	name := msg.GetNetdev().GetName()
+	var mac net.HardwareAddr
+	if rawMAC := msg.GetNetdev().GetMacAddress(); len(rawMAC) > 0 {
+		var zeroMAC [6]byte
+		if len(rawMAC) != len(zeroMAC) || rawMAC[0]&0x01 != 0 || bytes.Equal(rawMAC, zeroMAC[:]) {
+			return nil, fmt.Errorf("invalid MAC address %x for tap interface %q", rawMAC, name)
+		}
+		mac = net.HardwareAddr(bytes.Clone(rawMAC))
+	}
+
 	tap := &netlink.Tuntap{
 		LinkAttrs: netlink.LinkAttrs{
-			Name: msg.GetNetdev().GetName(),
+			Name: name,
 		},
 		Mode:       netlink.TUNTAP_MODE_TAP,
 		Flags:      netlink.TUNTAP_MULTI_QUEUE_DEFAULTS,
 		NonPersist: true,
 		Queues:     1,
 	}
-	if err := netlink.LinkAdd(tap); err != nil {
+	if err := linkAdd(tap); err != nil {
 		return nil, err
 	}
+	if len(tap.Fds) == 0 || tap.Fds[0] == nil {
+		closeTapFds(tap.Fds)
+		return nil, fmt.Errorf("tap interface %q created with no queue fds", tap.Name)
+	}
+	ifIndex := tap.Index
+	if len(mac) > 0 {
+		l, err := linkByName(tap.Name)
+		if err != nil {
+			closeTapFds(tap.Fds)
+			return nil, fmt.Errorf("failed to look up tap interface %q: %w", tap.Name, err)
+		}
+		if err := linkSetHardwareAddr(l, mac); err != nil {
+			closeTapFds(tap.Fds)
+			return nil, fmt.Errorf("failed to set MAC address %s on tap interface %q: %w", mac, tap.Name, err)
+		}
+		if ifIndex == 0 {
+			ifIndex = l.Attrs().Index
+		}
+	}
 	return &TapInterface{
-		name:    msg.GetNetdev().GetName(),
+		name:    tap.Name,
 		File:    tap.Fds[0],
-		ifIndex: tap.Index,
+		ifIndex: ifIndex,
 	}, nil
 }
 
