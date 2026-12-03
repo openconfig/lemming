@@ -39,6 +39,7 @@ steps:
       - PROJECT_ID=$PROJECT_ID
 images:
   - us-west1-docker.pkg.dev/${PROJECT_ID}/release/lemming:ga
+timeout: 3600s
 options:
   pool:
     name: projects/openconfig-lemming/locations/us-central1/workerPools/lemming-workerpool
