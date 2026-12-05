@@ -96,6 +96,44 @@ func TestCopy(t *testing.T) {
 	if _, state := action.Process(packet2, nil); state != fwdaction.DROP {
 		t.Errorf("%v processing returned bad result. Got %v want %v.", action, state, fwdaction.DROP)
 	}
+
+	// Verify bit-sliced copy across different field widths (4-byte IPv6 QoS -> 1-byte IPv4 QoS).
+	bitDesc := fwdpb.ActionDesc{
+		ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+		Action: &fwdpb.ActionDesc_Update{
+			Update: &fwdpb.UpdateActionDesc{
+				FieldId:   &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, Instance: 0}},
+				Field:     &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, Instance: 1}},
+				Type:      fwdpb.UpdateType_UPDATE_TYPE_COPY,
+				BitCount:  6,
+				BitOffset: 2,
+			},
+		},
+	}
+	bitAction, err := fwdaction.New(&bitDesc, ctx)
+	if err != nil {
+		t.Fatalf("New bit-sliced copy action failed: %v", err)
+	}
+	qosSrcID := fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, 1)
+	qosDstID := fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, 0)
+	packet3 := mock_fwdpacket.NewMockPacket(ctrl)
+	// src DSCP=46 (0x2e << 2 = 0xb8) + ECN=2 (0xba), dst originally DSCP=10 (0x28) + ECN=1 (0x29).
+	// Expected dst: DSCP=46 (0xb8) + original ECN=1 (0x29 & 0x03) = 0xb9.
+	packet3.EXPECT().Field(qosSrcID).Return([]byte{0x00, 0x00, 0x00, 0xba}, nil)
+	packet3.EXPECT().Field(qosDstID).Return([]byte{0x29}, nil)
+	packet3.EXPECT().Update(qosDstID, fwdpacket.OpSet, []byte{0xb9}).Return(nil)
+	if _, state := bitAction.Process(packet3, nil); state != fwdaction.CONTINUE {
+		t.Errorf("bit-sliced copy returned %v, want CONTINUE", state)
+	}
+
+	// Verify bit-sliced copy rejects too-short fields.
+	packet4 := mock_fwdpacket.NewMockPacket(ctrl)
+	packet4.EXPECT().Field(qosSrcID).Return([]byte{}, nil)
+	packet4.EXPECT().Field(qosDstID).Return([]byte{0x29}, nil)
+	packet4.EXPECT().String().Return("").AnyTimes()
+	if _, state := bitAction.Process(packet4, nil); state != fwdaction.DROP {
+		t.Errorf("bit-sliced copy with short field returned %v, want DROP", state)
+	}
 }
 
 // TestBitWrite tests the bit update action.
