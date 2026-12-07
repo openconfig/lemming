@@ -247,6 +247,7 @@ func (*HostPortControlRequest_Status) isHostPortControlRequest_Msg() {}
 type NetdevPort struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	MacAddress    []byte                 `protobuf:"bytes,2,opt,name=mac_address,json=macAddress,proto3" json:"mac_address,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -286,6 +287,13 @@ func (x *NetdevPort) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *NetdevPort) GetMacAddress() []byte {
+	if x != nil {
+		return x.MacAddress
+	}
+	return nil
 }
 
 type GenetlinkPort struct {
@@ -695,10 +703,12 @@ const file_dataplane_proto_packetio_packetio_proto_rawDesc = "" +
 	"\x16HostPortControlRequest\x12D\n" +
 	"\x04init\x18\x01 \x01(\v2..lucius.dataplane.packetio.HostPortControlInitH\x00R\x04init\x12,\n" +
 	"\x06status\x18\x02 \x01(\v2\x12.google.rpc.StatusH\x00R\x06statusB\x05\n" +
-	"\x03msg\" \n" +
+	"\x03msg\"A\n" +
 	"\n" +
 	"NetdevPort\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"=\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
+	"\vmac_address\x18\x02 \x01(\fR\n" +
+	"macAddress\"=\n" +
 	"\rGenetlinkPort\x12\x16\n" +
 	"\x06family\x18\x01 \x01(\tR\x06family\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\"\xc1\x02\n" +

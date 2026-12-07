@@ -48,19 +48,24 @@ import (
 )
 
 func TestCreateHostif(t *testing.T) {
+	switchMAC := []byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
 	tests := []struct {
-		desc     string
-		req      *saipb.CreateHostifRequest
-		want     *saipb.CreateHostifResponse
-		wantAttr *saipb.HostifAttribute
-		wantErr  string
+		desc       string
+		switchMAC  []byte
+		req        *saipb.CreateHostifRequest
+		want       *saipb.CreateHostifResponse
+		wantAttr   *saipb.HostifAttribute
+		wantCtlMsg *pktiopb.HostPortControlMessage
+		wantErr    string
+		wantCode   codes.Code
 	}{{
 		desc: "unknown type",
 		req:  &saipb.CreateHostifRequest{},
 		want: &saipb.CreateHostifResponse{
 			Oid: 1,
 		},
-		wantErr: "unknown type",
+		wantErr:  "unknown type",
+		wantCode: codes.InvalidArgument,
 	}, {
 		desc: "success netdev",
 		req: &saipb.CreateHostifRequest{
@@ -74,6 +79,69 @@ func TestCreateHostif(t *testing.T) {
 		wantAttr: &saipb.HostifAttribute{
 			Type:  saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
 			ObjId: proto.Uint64(2),
+		},
+		wantCtlMsg: &pktiopb.HostPortControlMessage{
+			DataplanePort: 2,
+			PortId:        3,
+			Op:            pktiopb.PortOperation_PORT_OPERATION_CREATE,
+			Port: &pktiopb.HostPortControlMessage_Netdev{
+				Netdev: &pktiopb.NetdevPort{},
+			},
+		},
+	}, {
+		desc:      "success netdev with switch src mac",
+		switchMAC: switchMAC,
+		req: &saipb.CreateHostifRequest{
+			Switch: 1,
+			Type:   saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId:  proto.Uint64(2),
+			Name:   []byte("Ethernet1_1_1"),
+		},
+		want: &saipb.CreateHostifResponse{
+			Oid: 3,
+		},
+		wantAttr: &saipb.HostifAttribute{
+			Type:  saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId: proto.Uint64(2),
+			Name:  []byte("Ethernet1_1_1"),
+		},
+		wantCtlMsg: &pktiopb.HostPortControlMessage{
+			DataplanePort: 2,
+			PortId:        3,
+			Op:            pktiopb.PortOperation_PORT_OPERATION_CREATE,
+			Port: &pktiopb.HostPortControlMessage_Netdev{
+				Netdev: &pktiopb.NetdevPort{
+					Name:       "Ethernet1_1_1",
+					MacAddress: switchMAC,
+				},
+			},
+		},
+	}, {
+		desc:      "success netdev with zero switch src mac treated as unset",
+		switchMAC: []byte{0, 0, 0, 0, 0, 0},
+		req: &saipb.CreateHostifRequest{
+			Switch: 1,
+			Type:   saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId:  proto.Uint64(2),
+			Name:   []byte("Ethernet1_1_1"),
+		},
+		want: &saipb.CreateHostifResponse{
+			Oid: 3,
+		},
+		wantAttr: &saipb.HostifAttribute{
+			Type:  saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId: proto.Uint64(2),
+			Name:  []byte("Ethernet1_1_1"),
+		},
+		wantCtlMsg: &pktiopb.HostPortControlMessage{
+			DataplanePort: 2,
+			PortId:        3,
+			Op:            pktiopb.PortOperation_PORT_OPERATION_CREATE,
+			Port: &pktiopb.HostPortControlMessage_Netdev{
+				Netdev: &pktiopb.NetdevPort{
+					Name: "Ethernet1_1_1",
+				},
+			},
 		},
 	}, {
 		desc: "success cpu port",
@@ -89,6 +157,64 @@ func TestCreateHostif(t *testing.T) {
 			Type:  saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
 			ObjId: proto.Uint64(10),
 		},
+		wantCtlMsg: &pktiopb.HostPortControlMessage{
+			DataplanePort: 10,
+			PortId:        3,
+			Op:            pktiopb.PortOperation_PORT_OPERATION_CREATE,
+			Port: &pktiopb.HostPortControlMessage_Netdev{
+				Netdev: &pktiopb.NetdevPort{},
+			},
+		},
+	}, {
+		desc:      "success cpu port with switch src mac",
+		switchMAC: switchMAC,
+		req: &saipb.CreateHostifRequest{
+			Switch: 1,
+			Type:   saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId:  proto.Uint64(10),
+			Name:   []byte("send_to_ingress"),
+		},
+		want: &saipb.CreateHostifResponse{
+			Oid: 3,
+		},
+		wantAttr: &saipb.HostifAttribute{
+			Type:  saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId: proto.Uint64(10),
+			Name:  []byte("send_to_ingress"),
+		},
+		wantCtlMsg: &pktiopb.HostPortControlMessage{
+			DataplanePort: 10,
+			PortId:        3,
+			Op:            pktiopb.PortOperation_PORT_OPERATION_CREATE,
+			Port: &pktiopb.HostPortControlMessage_Netdev{
+				Netdev: &pktiopb.NetdevPort{
+					Name:       "send_to_ingress",
+					MacAddress: switchMAC,
+				},
+			},
+		},
+	}, {
+		desc:      "invalid switch src mac length",
+		switchMAC: []byte{0x52, 0x54, 0x00},
+		req: &saipb.CreateHostifRequest{
+			Switch: 1,
+			Type:   saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId:  proto.Uint64(2),
+			Name:   []byte("Ethernet1_1_1"),
+		},
+		wantErr:  "invalid switch source MAC address",
+		wantCode: codes.InvalidArgument,
+	}, {
+		desc:      "invalid multicast switch src mac",
+		switchMAC: []byte{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01},
+		req: &saipb.CreateHostifRequest{
+			Switch: 1,
+			Type:   saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId:  proto.Uint64(2),
+			Name:   []byte("Ethernet1_1_1"),
+		},
+		wantErr:  "invalid switch source MAC address",
+		wantCode: codes.InvalidArgument,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.desc, func(t *testing.T) {
@@ -99,9 +225,13 @@ func TestCreateHostif(t *testing.T) {
 			c, mgr, stopFn := newTestHostif(t, dplane)
 			// Create switch and ports
 			swID := mgr.NextID()
-			mgr.StoreAttributes(swID, &saipb.SwitchAttribute{
+			swAttr := &saipb.SwitchAttribute{
 				CpuPort: proto.Uint64(10),
-			})
+			}
+			if tt.switchMAC != nil {
+				swAttr.SrcMacAddress = tt.switchMAC
+			}
+			mgr.StoreAttributes(swID, swAttr)
 			mgr.StoreAttributes(10, &saipb.PortAttribute{
 				OperStatus: saipb.PortOperStatus_PORT_OPER_STATUS_UP.Enum(),
 			})
@@ -153,13 +283,24 @@ func TestCreateHostif(t *testing.T) {
 				t.Fatalf("CreateHostif() unexpected err: %s", diff)
 			}
 			if gotErr != nil {
+				if tt.wantCode != codes.OK && status.Code(gotErr) != tt.wantCode {
+					t.Errorf("CreateHostif() status code = %v, want %v", status.Code(gotErr), tt.wantCode)
+				}
+				if len(dplane.gotEntryAddReqs) != 0 {
+					t.Errorf("CreateHostif() unexpectedly added %d table entries on error", len(dplane.gotEntryAddReqs))
+				}
 				return
 			}
 			if d := cmp.Diff(got, tt.want, protocmp.Transform()); d != "" {
 				t.Errorf("CreateHostif() failed: diff(-got,+want)\n:%s", d)
 			}
 
-			_ = <-msgCh
+			gotCtlMsg := <-msgCh
+			if tt.wantCtlMsg != nil {
+				if d := cmp.Diff(gotCtlMsg, tt.wantCtlMsg, protocmp.Transform(), protocmp.IgnoreFields(&pktiopb.HostPortControlMessage{}, "create")); d != "" {
+					t.Errorf("CreateHostif() control message diff(-got,+want):\n%s", d)
+				}
+			}
 			_ = <-msgCh
 
 			attr := &saipb.HostifAttribute{}

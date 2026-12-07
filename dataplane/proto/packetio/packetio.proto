@@ -31,6 +31,9 @@ message HostPortControlRequest {
   
 message NetdevPort {
     string name = 1;
+    // Optional 6-byte Ethernet MAC address to assign to the netdev.
+    // When empty, the kernel assigns a random MAC address.
+    bytes mac_address = 2;
 }
 
 message GenetlinkPort {
