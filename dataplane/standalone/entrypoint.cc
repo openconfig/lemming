@@ -19,8 +19,10 @@
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 
+#include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <string>
 
 #include "dataplane/proto/sai/acl.grpc.pb.h"
 #include "dataplane/proto/sai/bfd.grpc.pb.h"
@@ -181,14 +183,21 @@ std::unique_ptr<lemming::dataplane::sai::Entrypoint::Stub> entry;
 
 sai_status_t sai_api_initialize(
     _In_ uint64_t flags, _In_ const sai_service_method_table_t *services) {
-  FLAGS_log_dir = "/var/log";
+  const char *log_dir = std::getenv("LUCIUS_LOG_DIR");
+  FLAGS_log_dir =
+      (log_dir != nullptr && log_dir[0] != '\0') ? log_dir : "/var/log";
   google::InitGoogleLogging("lucius");
   google::InstallFailureSignalHandler();
 
   LOG(WARNING) << "initializing";
 
+  const char *target_server = std::getenv("SOC_TARGET_SERVER");
+  std::string server_addr =
+      (target_server != nullptr && target_server[0] != '\0')
+          ? target_server
+          : "10.0.2.2:50000";
   auto chan =
-      grpc::CreateChannel("10.0.2.2:50000", grpc::InsecureChannelCredentials());
+      grpc::CreateChannel(server_addr, grpc::InsecureChannelCredentials());
 
   acl = std::make_unique<lemming::dataplane::sai::Acl::Stub>(chan);
   bfd = std::make_unique<lemming::dataplane::sai::Bfd::Stub>(chan);
@@ -252,6 +261,7 @@ sai_status_t sai_api_initialize(
   lemming::dataplane::sai::InitializeRequest req;
   lemming::dataplane::sai::InitializeResponse resp;
   grpc::ClientContext context;
+  context.set_wait_for_ready(true);
   grpc::Status status = entry->Initialize(&context, req, &resp);
   if (!status.ok()) {
     LOG(ERROR) << status.error_message();
