@@ -589,6 +589,28 @@ func TestCreateNextHop(t *testing.T) {
 			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NHTable}},
 			Entries: []*fwdpb.TableEntryAddRequest_Entry{{
 				Actions: []*fwdpb.ActionDesc{{
+					ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
+					Action: &fwdpb.ActionDesc_Lookup{
+						Lookup: &fwdpb.LookupActionDesc{
+							TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: innerTTLCheckTable}},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_SET,
+							FieldId: &fwdpb.PacketFieldId{
+								Field: &fwdpb.PacketField{
+									FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8,
+									Instance: skipOuterTTLDecAttr,
+								},
+							},
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
+							Value: []byte{0x01},
+						},
+					},
+				}, {
 					ActionType: fwdpb.ActionType_ACTION_TYPE_ENCAP,
 					Action: &fwdpb.ActionDesc_Encap{
 						Encap: &fwdpb.EncapActionDesc{
@@ -690,6 +712,28 @@ func TestCreateNextHop(t *testing.T) {
 			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NHTable}},
 			Entries: []*fwdpb.TableEntryAddRequest_Entry{{
 				Actions: []*fwdpb.ActionDesc{{
+					ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
+					Action: &fwdpb.ActionDesc_Lookup{
+						Lookup: &fwdpb.LookupActionDesc{
+							TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: innerTTLCheckTable}},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_SET,
+							FieldId: &fwdpb.PacketFieldId{
+								Field: &fwdpb.PacketField{
+									FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8,
+									Instance: skipOuterTTLDecAttr,
+								},
+							},
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
+							Value: []byte{0x01},
+						},
+					},
+				}, {
 					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
 					Action: &fwdpb.ActionDesc_Update{
 						Update: &fwdpb.UpdateActionDesc{

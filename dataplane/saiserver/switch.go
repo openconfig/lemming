@@ -208,8 +208,12 @@ const (
 	decapECNCopyTable     = "decap-ecn-copy"
 	decapECNGuardTable    = "decap-ecn-guard"
 	decapEcnTable         = "decap-ecn"
+	innerTTLCheckTable    = "inner-ttl-check"
+	ttlDecTable           = "ttl-dec-table"
 	outputTable           = "output-table"
 	DefaultVlanId         = 1
+
+	skipOuterTTLDecAttr = 0 // Instance of PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8
 )
 
 type macTracker struct {
@@ -343,7 +347,6 @@ func newSwitch(mgr *attrmgr.AttrMgr, engine switchDataplaneAPI, s *grpc.Server, 
 	dplane := &luciusTrace{switchDataplaneAPI: engine, tracer: otel.Tracer("lucius")}
 
 	tracker := newMacTracker(dplane, opts)
-
 	vlan := newVlan(mgr, dplane, s)
 	q := newQueue(mgr, dplane, s)
 	sg := newSchedulerGroup(mgr, dplane, s)
@@ -940,6 +943,11 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, req *saipb.CreateSwitchRe
 		return nil, err
 	}
 
+	err = sw.createInnerTTLCheckTable(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	err = sw.createOutputTable(ctx, fmt.Sprint(cpuPortID))
 	if err != nil {
 		return nil, err
@@ -1370,8 +1378,81 @@ func (sw *saiSwitch) createDecapQoSTables(ctx context.Context) error {
 	return nil
 }
 
+func (sw *saiSwitch) createInnerTTLCheckTable(ctx context.Context) error {
+	_, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: innerTTLCheckTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions: []*fwdpb.ActionDesc{
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_DEC, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithValue([]byte{0x1})).Build(),
+			},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP,
+						},
+					}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	req := fwdconfig.TableEntryAddRequest(sw.dataplane.ID(), innerTTLCheckTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithBytes([]byte{0x00}))),
+			fwdconfig.DropAction(),
+		).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithBytes([]byte{0x01}))),
+			fwdconfig.DropAction(),
+		).Build()
+	if _, err := sw.dataplane.TableEntryAdd(ctx, req); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) error {
 	_, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: ttlDecTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions: []*fwdpb.ActionDesc{
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_DEC, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithValue([]byte{0x1})).Build(),
+			},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8,
+							Instance: skipOuterTTLDecAttr,
+						},
+					}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	ttlDecReq := fwdconfig.TableEntryAddRequest(sw.dataplane.ID(), ttlDecTable).AppendEntry(
+		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8).
+				WithBytes([]byte{0x01}),
+		)),
+		fwdconfig.ContinueAction(),
+	).Build()
+	if _, err := sw.dataplane.TableEntryAdd(ctx, ttlDecReq); err != nil {
+		return err
+	}
+
+	_, err = sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
 		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
 		Desc: &fwdpb.TableDesc{
 			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: outputTable}},
@@ -1397,23 +1478,23 @@ func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) er
 	).AppendEntry(
 		fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBytes([]byte{1}))), // FORWARD
 		fwdconfig.DecapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                                           // Decap L2 header.
-		fwdconfig.LookupAction(NHActionTable), // Apply additional encap actions
-		fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_DEC, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithValue([]byte{0x1}), // Decrement TTL.
-		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                         // Encap L2 header.
-		fwdconfig.LookupAction(NeighborTable), // Lookup in the neighbor table.
-		fwdconfig.LookupAction(SRCMACTable),   // Update source mac
+		fwdconfig.LookupAction(NHActionTable),                                                                                                           // Apply additional encap actions
+		fwdconfig.LookupAction(ttlDecTable),                                                                                                             // Decrement TTL unless skipped by tunnel encap.
+		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                                           // Encap L2 header.
+		fwdconfig.LookupAction(NeighborTable),                                                                                                           // Lookup in the neighbor table.
+		fwdconfig.LookupAction(SRCMACTable),                                                                                                             // Update source mac
 	).AppendEntry(
 		fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBytes([]byte{2}))), // COPY AND DROP
 		fwdconfig.TransmitAction(cpuPortID),
 	).AppendEntry(
 		fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBytes([]byte{3}))), // COPY AND FORWARD
 		fwdconfig.MirrorAction().WithPort(cpuPortID, fwdpb.PortAction_PORT_ACTION_OUTPUT).WithFields(fwdconfig.PacketFieldIDField(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TRAP_ID, 0), fwdconfig.PacketFieldIDField(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TARGET_EGRESS_PORT, 0)),
-		fwdconfig.DecapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                         // Decap L2 header.
-		fwdconfig.LookupAction(NHActionTable),                                                                                         // Apply additional encap actions
-		fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_DEC, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithValue([]byte{0x1}), // Decrement TTL.
-		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),                                                         // Encap L2 header.
-		fwdconfig.LookupAction(NeighborTable),                                                                                         // Lookup in the neighbor table.
-		fwdconfig.LookupAction(SRCMACTable),                                                                                           // Update source mac
+		fwdconfig.DecapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),   // Decap L2 header.
+		fwdconfig.LookupAction(NHActionTable),                                   // Apply additional encap actions
+		fwdconfig.LookupAction(ttlDecTable),                                     // Decrement TTL unless skipped by tunnel encap.
+		fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET),   // Encap L2 header.
+		fwdconfig.LookupAction(NeighborTable),                                   // Lookup in the neighbor table.
+		fwdconfig.LookupAction(SRCMACTable),                                     // Update source mac
 	)
 	if _, err := sw.dataplane.TableEntryAdd(ctx, req.Build()); err != nil {
 		return err

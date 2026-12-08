@@ -511,7 +511,11 @@ func (nh *nextHop) CreateNextHop(ctx context.Context, req *saipb.CreateNextHopRe
 		if len(req.Ip) == 4 {
 			headerID = fwdpb.PacketHeaderId_PACKET_HEADER_ID_IP4
 		}
-		actions = []*fwdpb.ActionDesc{}
+		actions = []*fwdpb.ActionDesc{
+			fwdconfig.Action(fwdconfig.LookupAction(innerTTLCheckTable)).Build(),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8).
+				WithFieldIDInstance(skipOuterTTLDecAttr).WithValue([]byte{0x01})).Build(),
+		}
 
 		switch tunnel.GetAttr().GetType() {
 		case saipb.TunnelType_TUNNEL_TYPE_IPINIP:
