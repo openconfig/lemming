@@ -15,15 +15,20 @@
 package saiserver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"strconv"
+	"sync"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openconfig/lemming/dataplane/dplaneopts"
@@ -68,6 +73,8 @@ type saiSwitch struct {
 	rpf             *rpfGroup
 	wred            *wred
 	mgr             *attrmgr.AttrMgr
+	macTracker      *macTracker
+	mu              sync.Mutex
 }
 
 type switchDataplaneAPI interface {
@@ -205,8 +212,137 @@ const (
 	DefaultVlanId         = 1
 )
 
+type macTracker struct {
+	mu        sync.Mutex
+	dataplane switchDataplaneAPI
+	opts      *dplaneopts.Options
+	refs      map[[6]byte]int
+}
+
+func newMacTracker(dataplane switchDataplaneAPI, opts *dplaneopts.Options) *macTracker {
+	return &macTracker{
+		dataplane: dataplane,
+		opts:      opts,
+		refs:      make(map[[6]byte]int),
+	}
+}
+
+func isValidRouterMAC(mac []byte) ([6]byte, bool) {
+	var key [6]byte
+	if len(mac) != 6 {
+		return key, false
+	}
+	copy(key[:], mac)
+	if key == [6]byte{} {
+		return key, false
+	}
+	return key, true
+}
+
+func (m *macTracker) Reset() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refs = make(map[[6]byte]int)
+}
+
+func (m *macTracker) acquire(ctx context.Context, mac []byte) error {
+	if m == nil {
+		return nil
+	}
+	key, ok := isValidRouterMAC(mac)
+	if !ok {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refs[key] == 0 {
+		req := &fwdpb.TableEntryAddRequest{
+			ContextId: &fwdpb.ContextId{Id: m.dataplane.ID()},
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: MyMacTable}},
+			EntryDesc: &fwdpb.EntryDesc{
+				Entry: &fwdpb.EntryDesc_Flow{
+					Flow: &fwdpb.FlowEntryDesc{
+						Priority: math.MaxUint32 - 1,
+						Bank:     0,
+						Fields: []*fwdpb.PacketFieldMaskedBytes{
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).
+								WithBytes(key[:], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}).Build(),
+						},
+					},
+				},
+			},
+			Actions: getL3Pipeline(m.opts.SkipIPValidation),
+		}
+		if _, err := m.dataplane.TableEntryAdd(ctx, req); err != nil {
+			return err
+		}
+	}
+	m.refs[key]++
+	return nil
+}
+
+func (m *macTracker) release(ctx context.Context, mac []byte) error {
+	if m == nil {
+		return nil
+	}
+	key, ok := isValidRouterMAC(mac)
+	if !ok {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cnt := m.refs[key]
+	if cnt == 0 {
+		return nil
+	}
+	if cnt == 1 {
+		req := &fwdpb.TableEntryRemoveRequest{
+			ContextId: &fwdpb.ContextId{Id: m.dataplane.ID()},
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: MyMacTable}},
+			EntryDesc: &fwdpb.EntryDesc{
+				Entry: &fwdpb.EntryDesc_Flow{
+					Flow: &fwdpb.FlowEntryDesc{
+						Priority: math.MaxUint32 - 1,
+						Bank:     0,
+						Fields: []*fwdpb.PacketFieldMaskedBytes{
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).
+								WithBytes(key[:], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}).Build(),
+						},
+					},
+				},
+			},
+		}
+		if _, err := m.dataplane.TableEntryRemove(ctx, req); err != nil {
+			return err
+		}
+		delete(m.refs, key)
+		return nil
+	}
+	m.refs[key] = cnt - 1
+	return nil
+}
+
+func (m *macTracker) replace(ctx context.Context, oldMAC, newMAC []byte) error {
+	if bytes.Equal(oldMAC, newMAC) {
+		return nil
+	}
+	if err := m.acquire(ctx, newMAC); err != nil {
+		return err
+	}
+	if err := m.release(ctx, oldMAC); err != nil {
+		_ = m.release(ctx, newMAC)
+		return err
+	}
+	return nil
+}
+
 func newSwitch(mgr *attrmgr.AttrMgr, engine switchDataplaneAPI, s *grpc.Server, opts *dplaneopts.Options) (*saiSwitch, error) {
 	dplane := &luciusTrace{switchDataplaneAPI: engine, tracer: otel.Tracer("lucius")}
+
+	tracker := newMacTracker(dplane, opts)
 
 	vlan := newVlan(mgr, dplane, s)
 	q := newQueue(mgr, dplane, s)
@@ -235,19 +371,20 @@ func newSwitch(mgr *attrmgr.AttrMgr, engine switchDataplaneAPI, s *grpc.Server, 
 		nextHopGroup:    newNextHopGroup(mgr, engine, s),
 		nextHop:         newNextHop(mgr, engine, s),
 		route:           newRoute(mgr, engine, s),
-		routerInterface: newRouterInterface(mgr, engine, s),
+		routerInterface: newRouterInterface(mgr, engine, s, tracker),
 		Lag:             newLAG(mgr, engine, s),
 		tunnel:          newTunnel(mgr, engine, s),
 		udf:             newUdf(mgr, engine, s),
 		scheduler:       newScheduler(mgr, engine, s),
 		qosMap:          newQOSMap(mgr, engine, s),
-		virtualRouter:   newVirtualRouter(mgr, engine, s),
+		virtualRouter:   newVirtualRouter(mgr, engine, s, tracker),
 		rpf:             newRpfGroup(mgr, engine, s),
 		buffer:          newBuffer(mgr, engine, s),
 		wred:            newWRED(mgr, engine, s),
 		queue:           q,
 		sg:              sg,
 		mgr:             mgr,
+		macTracker:      tracker,
 	}
 	saipb.RegisterSwitchServer(s, sw)
 	saipb.RegisterStpServer(s, sw.stp)
@@ -260,7 +397,7 @@ func (sw *saiSwitch) RemoveSwitch(ctx context.Context, req *saipb.RemoveSwitchRe
 }
 
 // CreateSwitch a creates a new switch and populates its default values.
-func (sw *saiSwitch) CreateSwitch(ctx context.Context, _ *saipb.CreateSwitchRequest) (*saipb.CreateSwitchResponse, error) {
+func (sw *saiSwitch) CreateSwitch(ctx context.Context, req *saipb.CreateSwitchRequest) (*saipb.CreateSwitchResponse, error) {
 	if id, err := sw.mgr.GetUint64SwitchID(); err == nil {
 		slog.InfoContext(ctx, "Using existing switch id", "id", id)
 		return &saipb.CreateSwitchResponse{
@@ -824,6 +961,11 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, _ *saipb.CreateSwitchRequ
 	if _, err := sw.dataplane.TableCreate(ctx, myMAC); err != nil {
 		return nil, err
 	}
+	if len(req.GetSrcMacAddress()) > 0 {
+		if err := sw.macTracker.acquire(ctx, req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
+	}
 
 	stpResp, err := attrmgr.InvokeAndSave(ctx, sw.mgr, sw.stp.CreateStp, &saipb.CreateStpRequest{
 		Switch: swID,
@@ -979,6 +1121,9 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, _ *saipb.CreateSwitchRequ
 			saipb.InDropReason_IN_DROP_REASON_LPM6_MISS,
 		},
 		AvailableSwitchIngressDropCounters: proto.Uint32(2),
+	}
+	if req.SrcMacAddress != nil {
+		attrs.SrcMacAddress = req.SrcMacAddress
 	}
 	sw.mgr.StoreAttributes(swID, attrs)
 	return &saipb.CreateSwitchResponse{
@@ -1278,19 +1423,37 @@ func (sw *saiSwitch) createOutputTable(ctx context.Context, cpuPortID string) er
 }
 
 func (sw *saiSwitch) SetSwitchAttribute(ctx context.Context, req *saipb.SetSwitchAttributeRequest) (*saipb.SetSwitchAttributeResponse, error) {
-	switch {
-	case req.PreIngressAcl != nil:
+	if req.PreIngressAcl != nil {
 		if err := sw.bindACLTable(ctx, fmt.Sprint(req.GetPreIngressAcl()), PreIngressActionTable); err != nil {
 			return nil, err
 		}
-	case req.IngressAcl != nil:
+	}
+	if req.IngressAcl != nil {
 		if err := sw.bindACLTable(ctx, fmt.Sprint(req.GetIngressAcl()), IngressActionTable); err != nil {
 			return nil, err
 		}
-	case req.EgressAcl != nil:
+	}
+	if req.EgressAcl != nil {
 		if err := sw.bindACLTable(ctx, fmt.Sprint(req.GetEgressAcl()), EgressActionTable); err != nil {
 			return nil, err
 		}
+	}
+	if req.SrcMacAddress != nil {
+		sw.mu.Lock()
+		defer sw.mu.Unlock()
+		if !sw.mgr.Exists(fmt.Sprint(req.GetOid())) {
+			return nil, status.Errorf(codes.NotFound, "switch %d not found", req.GetOid())
+		}
+		oldAttr := &saipb.SwitchAttribute{}
+		if err := sw.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), oldAttr); err != nil {
+			return nil, err
+		}
+		if err := sw.macTracker.replace(ctx, oldAttr.GetSrcMacAddress(), req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
+		sw.mgr.StoreAttributes(req.GetOid(), &saipb.SwitchAttribute{
+			SrcMacAddress: req.SrcMacAddress,
+		})
 	}
 	return &saipb.SetSwitchAttributeResponse{}, nil
 }
@@ -1389,6 +1552,7 @@ func (sw *saiSwitch) Reset() {
 	sw.vlan.Reset()
 	sw.port.Reset()
 	sw.hostif.Reset()
+	sw.macTracker.Reset()
 	sw.tunnel.Reset()
 }
 
