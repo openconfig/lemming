@@ -196,6 +196,11 @@ const (
 	invalidIngress        = "invalid-ingress"
 	invalidIngressV4Table = "invalid-ingress-v4"
 	invalidIngressV6Table = "invalid-ingress-v6"
+	decapTTLTable         = "decap-ttl"
+	decapDSCPTable        = "decap-dscp"
+	decapECNCopyTable     = "decap-ecn-copy"
+	decapECNGuardTable    = "decap-ecn-guard"
+	decapEcnTable         = "decap-ecn"
 	outputTable           = "output-table"
 	DefaultVlanId         = 1
 )
@@ -793,6 +798,11 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, _ *saipb.CreateSwitchRequ
 		return nil, err
 	}
 
+	err = sw.createDecapQoSTables(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	err = sw.createOutputTable(ctx, fmt.Sprint(cpuPortID))
 	if err != nil {
 		return nil, err
@@ -1104,6 +1114,114 @@ func (sw *saiSwitch) createInvalidPacketFilter(ctx context.Context) error {
 		return err
 	}
 
+	return nil
+}
+
+func (sw *saiSwitch) createDecapQoSTables(ctx context.Context) error {
+	// RFC 6040 §4.2 ECN decapsulation table:
+	//   Priority 1: outer == CE (0x03) and inner == Not-ECT (0x00) -> DROP
+	//   Priority 2: outer == CE (0x03) -> mark inner ECN = CE (0x03)
+	//   Priority 3: outer == ECT(1) (0x01) and inner == ECT(0) (0x02) -> mark inner ECN = ECT(1) (0x01)
+	//   Default miss: CONTINUE (leave inner ECN untouched)
+	if _, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: decapEcnTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_FLOW,
+			Actions:   []*fwdpb.ActionDesc{{ActionType: fwdpb.ActionType_ACTION_TYPE_CONTINUE}},
+			Table: &fwdpb.TableDesc_Flow{
+				Flow: &fwdpb.FlowTableDesc{BankCount: 1},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	ecnReq := fwdconfig.TableEntryAddRequest(sw.dataplane.ID(), decapEcnTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithInstance(0).WithBytes([]byte{0, 0, 0, 0x03}, []byte{0, 0, 0, 0x03}),
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithInstance(1).WithBytes([]byte{0, 0, 0, 0x00}, []byte{0, 0, 0, 0x03}),
+			).WithPriority(1)),
+			fwdconfig.DropAction(),
+		).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithInstance(0).WithBytes([]byte{0, 0, 0, 0x03}, []byte{0, 0, 0, 0x03}),
+			).WithPriority(2)),
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+				WithFieldIDInstance(1).WithBitOp(2, 0).WithValue([]byte{0x03}),
+		).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithInstance(0).WithBytes([]byte{0, 0, 0, 0x01}, []byte{0, 0, 0, 0x03}),
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithInstance(1).WithBytes([]byte{0, 0, 0, 0x02}, []byte{0, 0, 0, 0x03}),
+			).WithPriority(3)),
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+				WithFieldIDInstance(1).WithBitOp(2, 0).WithValue([]byte{0x01}),
+		).Build()
+	if _, err := sw.dataplane.TableEntryAdd(ctx, ecnReq); err != nil {
+		return err
+	}
+
+	// Guard inner-IP decap operations on IP_VERSION(Instance 1) == 4 or 6 so non-IP inner frames (e.g. ARP) pass safely.
+	guardedTables := []struct {
+		name   string
+		action fwdconfig.ActionDescBuilder
+	}{
+		{
+			name: decapTTLTable,
+			action: fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).
+				WithFieldIDInstance(1).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithFieldSrcInstance(0),
+		},
+		{
+			name: decapDSCPTable,
+			action: fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+				WithFieldIDInstance(1).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithFieldSrcInstance(0).WithBitOp(6, 2),
+		},
+		{
+			name: decapECNCopyTable,
+			action: fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).
+				WithFieldIDInstance(1).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS).WithFieldSrcInstance(0).WithBitOp(2, 0),
+		},
+		{
+			name:   decapECNGuardTable,
+			action: fwdconfig.LookupAction(decapEcnTable),
+		},
+	}
+	for _, tbl := range guardedTables {
+		if _, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+			ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+			Desc: &fwdpb.TableDesc{
+				TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: tbl.name}},
+				TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+				Actions:   []*fwdpb.ActionDesc{{ActionType: fwdpb.ActionType_ACTION_TYPE_CONTINUE}},
+				Table: &fwdpb.TableDesc_Exact{
+					Exact: &fwdpb.ExactTableDesc{
+						FieldIds: []*fwdpb.PacketFieldId{{
+							Field: &fwdpb.PacketField{
+								FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION,
+								Instance: 1,
+							},
+						}},
+					},
+				},
+			},
+		}); err != nil {
+			return err
+		}
+		entryReq := fwdconfig.TableEntryAddRequest(sw.dataplane.ID(), tbl.name).
+			AppendEntry(
+				fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION).WithInstance(1).WithBytes([]byte{ipVersion4}))),
+				tbl.action,
+			).
+			AppendEntry(
+				fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION).WithInstance(1).WithBytes([]byte{ipVersion6}))),
+				tbl.action,
+			).Build()
+		if _, err := sw.dataplane.TableEntryAdd(ctx, entryReq); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

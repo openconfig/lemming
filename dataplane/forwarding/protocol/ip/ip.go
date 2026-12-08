@@ -147,12 +147,12 @@ func (ip *IP) lookup(id fwdpacket.FieldID) (header, error) {
 		if hid := header.ID(); greField == (hid == fwdpb.PacketHeaderId_PACKET_HEADER_ID_GRE) {
 			found = header
 			if instance == id.Instance {
-				break
+				return found, nil
 			}
 			instance++
 		}
 	}
-	if found != nil {
+	if found != nil && id.Instance == fwdpacket.LastField {
 		return found, nil
 	}
 	return nil, fmt.Errorf("ip: lookup failed, header for field %v does not exist", id)

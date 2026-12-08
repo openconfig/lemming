@@ -35,6 +35,12 @@ func PacketFieldBytes(field fwdpb.PacketFieldNum) *PacketFieldBytesBuilder {
 	}
 }
 
+// WithInstance sets the field instance.
+func (pfb *PacketFieldBytesBuilder) WithInstance(instance uint32) *PacketFieldBytesBuilder {
+	pfb.instance = instance
+	return pfb
+}
+
 // WithBytes sets the bytes value.
 func (pfb *PacketFieldBytesBuilder) WithBytes(b []byte) *PacketFieldBytesBuilder {
 	pfb.bytes = b
@@ -85,6 +91,12 @@ func PacketFieldMaskedBytes(field fwdpb.PacketFieldNum) *PacketFieldMaskedBytesB
 	return &PacketFieldMaskedBytesBuilder{
 		field: field,
 	}
+}
+
+// WithInstance sets the field instance.
+func (b *PacketFieldMaskedBytesBuilder) WithInstance(instance uint32) *PacketFieldMaskedBytesBuilder {
+	b.instance = instance
+	return b
 }
 
 // WithBytes sets the bytes and mask value.

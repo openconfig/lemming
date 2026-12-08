@@ -15,8 +15,10 @@
 package ip
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdpacket"
 	"github.com/openconfig/lemming/dataplane/forwarding/util/frame"
 	fwdpb "github.com/openconfig/lemming/proto/forwarding"
 )
@@ -179,4 +181,80 @@ func FuzzParseIP(f *testing.F) {
 			t.Fatalf("parsed IP header length %d is smaller than minimum %d", len(h.Header()), ip4HeaderBytes)
 		}
 	})
+}
+
+func TestIPLookupInstanceBounds(t *testing.T) {
+	singleIPv4 := []byte{
+		0x45, 0x2b, 0x00, 0x14,
+		0x00, 0x01, 0x00, 0x00,
+		0x32, 0x11, 0x00, 0x00, // TTL=50, Proto=UDP
+		0x0a, 0x00, 0x00, 0x01,
+		0x0a, 0x00, 0x00, 0x02,
+	}
+	ipinip := []byte{
+		0x45, 0x2b, 0x00, 0x28,
+		0x00, 0x01, 0x00, 0x00,
+		0x32, 0x04, 0x00, 0x00, // Outer TTL=50, Proto=IPinIP (4)
+		0x0a, 0x00, 0x00, 0x01,
+		0x0a, 0x00, 0x00, 0x02,
+		0x45, 0xb8, 0x00, 0x14,
+		0x00, 0x02, 0x00, 0x00,
+		0x40, 0x11, 0x00, 0x00, // Inner TTL=64, Proto=UDP
+		0xc0, 0xa8, 0x01, 0x01,
+		0xc0, 0xa8, 0x01, 0x02,
+	}
+	greIPv4 := []byte{
+		0x45, 0x2b, 0x00, 0x30,
+		0x00, 0x01, 0x00, 0x00,
+		0x32, 0x2f, 0x00, 0x00, // Outer TTL=50, Proto=GRE (47)
+		0x0a, 0x00, 0x00, 0x01,
+		0x0a, 0x00, 0x00, 0x02,
+		0x20, 0x00, 0x08, 0x00, // GRE flags (Key), Proto=IPv4
+		0x00, 0x00, 0x00, 0x07, // GRE Key=7
+		0x45, 0xb8, 0x00, 0x14,
+		0x00, 0x02, 0x00, 0x00,
+		0x40, 0x11, 0x00, 0x00, // Inner TTL=64, Proto=UDP
+		0xc0, 0xa8, 0x01, 0x01,
+		0xc0, 0xa8, 0x01, 0x02,
+	}
+
+	tests := []struct {
+		name     string
+		raw      []byte
+		fieldNum fwdpb.PacketFieldNum
+		instance uint32
+		want     []byte
+		wantErr  bool
+	}{
+		{name: "single_ip_inst0_ver", raw: singleIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, instance: 0, want: []byte{4}},
+		{name: "single_ip_last_ver", raw: singleIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, instance: fwdpacket.LastField, want: []byte{4}},
+		{name: "single_ip_inst1_ver_oob", raw: singleIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, instance: 1, wantErr: true},
+		{name: "single_ip_inst1_qos_oob", raw: singleIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, instance: 1, wantErr: true},
+		{name: "ipinip_inst0_ttl", raw: ipinip, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 0, want: []byte{50}},
+		{name: "ipinip_inst1_ttl", raw: ipinip, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 1, want: []byte{64}},
+		{name: "ipinip_last_ttl", raw: ipinip, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: fwdpacket.LastField, want: []byte{64}},
+		{name: "ipinip_inst2_ttl_oob", raw: ipinip, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 2, wantErr: true},
+		{name: "gre_inst0_ttl", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 0, want: []byte{50}},
+		{name: "gre_inst1_ttl", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 1, want: []byte{64}},
+		{name: "gre_inst2_ttl_oob", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP, instance: 2, wantErr: true},
+		{name: "gre_key_inst0", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_GRE_KEY, instance: 0, want: []byte{0, 0, 0, 7}},
+		{name: "gre_key_last", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_GRE_KEY, instance: fwdpacket.LastField, want: []byte{0, 0, 0, 7}},
+		{name: "gre_key_inst1_oob", raw: greIPv4, fieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_GRE_KEY, instance: 1, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, err := parseIP(frame.NewFrame(append([]byte(nil), tc.raw...)), nil)
+			if err != nil {
+				t.Fatalf("parseIP() failed: %v", err)
+			}
+			got, err := h.Field(fwdpacket.NewFieldIDFromNum(tc.fieldNum, tc.instance))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Field(num=%v, inst=%d) err = %v, wantErr %v", tc.fieldNum, tc.instance, err, tc.wantErr)
+			}
+			if !tc.wantErr && !bytes.Equal(got, tc.want) {
+				t.Fatalf("Field(num=%v, inst=%d) = %x, want %x", tc.fieldNum, tc.instance, got, tc.want)
+			}
+		})
+	}
 }

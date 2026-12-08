@@ -42,7 +42,7 @@ func getBit(bytes []byte, bitpos uint) byte {
 
 // writeBit sets the bit at the specified position.
 // It is assumed that bitpos (0 indexed) exists within the byte slice and
-// bytes has atleast one byte.
+// bytes has at least one byte.
 func writeBit(bytes []byte, bitpos uint, v byte) {
 	idx := len(bytes) - 1 - int(bitpos>>byteLogCount)
 	pos := (bitpos & (byteBitCount - 1))
@@ -99,12 +99,29 @@ func (u *update) Process(packet fwdpacket.Packet, _ fwdobject.Counters) (fwdacti
 		e = packet.Update(u.fieldID, fwdpacket.OpSet, u.bytesArg)
 
 	case fwdpb.UpdateType_UPDATE_TYPE_COPY:
-		arg, err := packet.Field(u.fieldArg)
+		srcBytes, err := packet.Field(u.fieldArg)
 		if err != nil {
 			e = err
 			return nil, fwdaction.DROP
 		}
-		e = packet.Update(u.fieldID, fwdpacket.OpSet, fwdpacket.Pad(u.fieldID, arg))
+		if u.bitCount == 0 {
+			e = packet.Update(u.fieldID, fwdpacket.OpSet, fwdpacket.Pad(u.fieldID, srcBytes))
+			break
+		}
+		dstBytes, err := packet.Field(u.fieldID)
+		if err != nil {
+			e = err
+			return nil, fwdaction.DROP
+		}
+		if (byteBitCount*uint(len(srcBytes))) < (u.bitCount+u.bitOffset) ||
+			(byteBitCount*uint(len(dstBytes))) < (u.bitCount+u.bitOffset) {
+			e = fmt.Errorf("actions: Update %v on packet %v failed, field lengths src=%v dst=%v too short for %d bits at offset %d", u, packet, len(srcBytes), len(dstBytes), u.bitCount, u.bitOffset)
+			return nil, fwdaction.DROP
+		}
+		for i := uint(0); i < u.bitCount; i++ {
+			writeBit(dstBytes, i+u.bitOffset, getBit(srcBytes, i+u.bitOffset))
+		}
+		e = packet.Update(u.fieldID, fwdpacket.OpSet, dstBytes)
 
 	case fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE:
 		arg, err := packet.Field(u.fieldID)

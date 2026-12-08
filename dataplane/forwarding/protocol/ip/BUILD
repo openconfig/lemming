@@ -25,6 +25,7 @@ go_test(
     srcs = ["ip_test.go"],
     embed = [":ip"],
     deps = [
+        "//dataplane/forwarding/infra/fwdpacket",
         "//dataplane/forwarding/util/frame",
         "//proto/forwarding",
     ],
