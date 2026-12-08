@@ -1052,8 +1052,10 @@ func (ri *routerInterface) CreateRouterInterface(ctx context.Context, req *saipb
 	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT:
 	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_SUB_PORT:
 		vlanID = uint16(req.GetOuterVlanId())
-	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK: // TODO: Support loopback interfaces
-		slog.WarnContext(ctx, "loopback interfaces not supported")
+	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK:
+		if err := ri.macTracker.acquire(ctx, req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
 		return &saipb.CreateRouterInterfaceResponse{Oid: id}, nil
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown interface type: %v", req.GetType())
@@ -1162,7 +1164,7 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 	resp := &saipb.GetRouterInterfaceAttributeResponse{}
 	err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
 		Oid:      req.GetOid(),
-		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_PORT_ID, saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_TYPE},
+		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_TYPE},
 	}, resp)
 	if err != nil {
 		return nil, err
@@ -1173,22 +1175,39 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 		return nil, err
 	}
 
+	switch resp.GetAttr().GetType() {
+	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK:
+		if err := ri.macTracker.release(ctx, allAttr.GetSrcMacAddress()); err != nil {
+			slog.WarnContext(ctx, "failed to remove MyMacTable entry for RouterInterface", "err", err)
+		}
+		return &saipb.RemoveRouterInterfaceResponse{}, nil
+
+	}
+
+	portResp := &saipb.GetRouterInterfaceAttributeResponse{}
+	if err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
+		Oid:      req.GetOid(),
+		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_PORT_ID},
+	}, portResp); err != nil {
+		return nil, err
+	}
+
 	var vlanID uint16
 	if resp.GetAttr().GetType() == saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_SUB_PORT {
-		resp := &saipb.GetRouterInterfaceAttributeResponse{}
+		vlanResp := &saipb.GetRouterInterfaceAttributeResponse{}
 		err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
 			Oid:      req.GetOid(),
 			AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_OUTER_VLAN_ID},
-		}, resp)
+		}, vlanResp)
 		if err != nil {
 			return nil, err
 		}
-		vlanID = uint16(resp.GetAttr().GetOuterVlanId())
+		vlanID = uint16(vlanResp.GetAttr().GetOuterVlanId())
 	}
 
 	nid, err := ri.dataplane.ObjectNID(ctx, &fwdpb.ObjectNIDRequest{
 		ContextId: &fwdpb.ContextId{Id: ri.dataplane.ID()},
-		ObjectId:  &fwdpb.ObjectId{Id: fmt.Sprint(resp.GetAttr().GetPortId())},
+		ObjectId:  &fwdpb.ObjectId{Id: fmt.Sprint(portResp.GetAttr().GetPortId())},
 	})
 	if err != nil {
 		return nil, err
@@ -1248,11 +1267,13 @@ func (ri *routerInterface) SetRouterInterfaceAttribute(ctx context.Context, req 
 		if err := ri.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), oldAttr); err != nil {
 			return nil, err
 		}
-		if _, err := ri.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), SRCMACTable).AppendEntry(
-			fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetOid()))),
-			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_SRC).WithValue(req.GetSrcMacAddress()),
-		).Build()); err != nil {
-			return nil, err
+		if oldAttr.GetType() != saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK {
+			if _, err := ri.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), SRCMACTable).AppendEntry(
+				fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetOid()))),
+				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_SRC).WithValue(req.GetSrcMacAddress()),
+			).Build()); err != nil {
+				return nil, err
+			}
 		}
 		if err := ri.macTracker.replace(ctx, oldAttr.GetSrcMacAddress(), req.GetSrcMacAddress()); err != nil {
 			return nil, err

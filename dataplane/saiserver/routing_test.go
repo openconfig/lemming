@@ -29,7 +29,6 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/openconfig/lemming/dataplane/dplaneopts"
-
 	"github.com/openconfig/lemming/dataplane/forwarding/fwdconfig"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdcontext"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdobject"
@@ -1546,8 +1545,8 @@ func TestCreateRouterInterface(t *testing.T) {
 				ctx: fwdcontext.New("foo", "foo"),
 			}
 			if err := dplane.ctx.Objects.Insert(&fwdobject.Base{}, &fwdpb.ObjectId{Id: "10"}); err != nil {
-				t.Fatalf("Objects.Insert failed: %v", err)
-			}
+		t.Fatalf("Objects.Insert failed: %v", err)
+	}
 			c, _, stopFn := newTestRouterInterface(t, dplane)
 			defer stopFn()
 			_, gotErr := c.CreateRouterInterface(context.TODO(), tt.req)
@@ -1738,7 +1737,7 @@ func newTestHash(t testing.TB, api switchDataplaneAPI) (saipb.HashClient, *attrm
 	return saipb.NewHashClient(conn), mgr, stopFn
 }
 
-func TestMyMacRefCount(t *testing.T) {
+func TestLoopbackRouterInterfaceAndMyMacRefCount(t *testing.T) {
 	dplane := &fakeSwitchDataplane{
 		ctx: fwdcontext.New("foo", "foo"),
 	}
@@ -1810,7 +1809,22 @@ func TestMyMacRefCount(t *testing.T) {
 		t.Fatalf("after CreateVirtualRouter(macA): got %d MyMacTable adds, want 1", got)
 	}
 
-	// Create port RIF with macA -> ref count 3.
+	// Create loopback RIF with same macA -> ref count 3, no ObjectNID call.
+	nidBefore := len(dplane.gotObjectNIDReqs)
+	loResp, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch:          swResp.Oid,
+		VirtualRouterId: proto.Uint64(vrResp.Oid),
+		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK.Enum(),
+		SrcMacAddress:   macA,
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterInterface(LOOPBACK) failed: %v", err)
+	}
+	if got := len(dplane.gotObjectNIDReqs); got != nidBefore {
+		t.Fatalf("CreateRouterInterface(LOOPBACK) made unexpected ObjectNID calls: %d", got-nidBefore)
+	}
+
+	// Create port RIF with macA -> ref count 4.
 	portRifResp, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
 		Switch:          swResp.Oid,
 		VirtualRouterId: proto.Uint64(vrResp.Oid),
@@ -1823,7 +1837,7 @@ func TestMyMacRefCount(t *testing.T) {
 	}
 
 	// SetRouterInterfaceAttribute on port RIF from macA -> macB:
-	// macA still has refs (2), so not removed; macB transitions 0->1 -> added!
+	// macA still has refs (3), so not removed; macB transitions 0->1 -> added!
 	if _, err := riCli.SetRouterInterfaceAttribute(ctx, &saipb.SetRouterInterfaceAttributeRequest{
 		Oid:           portRifResp.Oid,
 		SrcMacAddress: macB,
@@ -1863,6 +1877,18 @@ func TestMyMacRefCount(t *testing.T) {
 		t.Fatalf("after RemoveRouterInterface(PORT): got %d removes for macB, want 1", got)
 	}
 
+	// Remove loopback RIF -> no ObjectNID call on PortId=0, ref count 3->2, macA NOT removed.
+	nidBefore = len(dplane.gotObjectNIDReqs)
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: loResp.Oid}); err != nil {
+		t.Fatalf("RemoveRouterInterface(LOOPBACK) failed: %v", err)
+	}
+	if got := len(dplane.gotObjectNIDReqs); got != nidBefore {
+		t.Fatalf("RemoveRouterInterface(LOOPBACK) made unexpected ObjectNID calls")
+	}
+	if got := countMyMacRemoves(macA); got != 0 {
+		t.Fatalf("macA prematurely removed after loopback RIF removal")
+	}
+
 	// SetSwitchAttribute to macB and RemoveVirtualRouter -> macA transitions 2->1->0 -> removed!
 	if _, err := swCli.SetSwitchAttribute(ctx, &saipb.SetSwitchAttributeRequest{
 		Oid:           swResp.Oid,
@@ -1883,7 +1909,7 @@ func TestMyMacRefCount(t *testing.T) {
 	// I-2: Set*Attribute on removed/missing OIDs must return NotFound and NOT leak MyMac refs.
 	addsBefore := len(dplane.gotEntryAddReqs)
 	if _, err := riCli.SetRouterInterfaceAttribute(ctx, &saipb.SetRouterInterfaceAttributeRequest{
-		Oid:           portRifResp.Oid,
+		Oid:           loResp.Oid,
 		SrcMacAddress: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99},
 	}); errdiff.Check(err, "NotFound") != "" {
 		t.Fatalf("SetRouterInterfaceAttribute(removed) got err %v, want NotFound", err)
@@ -2027,3 +2053,4 @@ func TestSetVirtualRouterAttributeDefaultAndAttrless(t *testing.T) {
 		t.Fatalf("SetVirtualRouterAttribute(removed attrless VR2) got %v, want NotFound", err)
 	}
 }
+
