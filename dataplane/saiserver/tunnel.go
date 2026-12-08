@@ -216,12 +216,13 @@ func (t *tunnel) CreateTunnel(ctx context.Context, req *saipb.CreateTunnelReques
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if req.GetEncapEcnMode() == saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED {
-		for _, mapID := range req.GetEncapMappers() {
-			switch t.tunnelMaps[mapID] {
-			case saipb.TunnelMapType_TUNNEL_MAP_TYPE_OECN_TO_UECN, saipb.TunnelMapType_TUNNEL_MAP_TYPE_UECN_OECN_TO_OECN:
-				return nil, status.Errorf(codes.Unimplemented, "encap ECN mappers with USER_DEFINED mode are not supported")
-			}
+	uniqueEncapMapIDs := slices.Clone(req.GetEncapMappers())
+	slices.Sort(uniqueEncapMapIDs)
+	uniqueEncapMapIDs = slices.Compact(uniqueEncapMapIDs)
+
+	for _, mapID := range uniqueEncapMapIDs {
+		if _, ok := t.tunnelMaps[mapID]; !ok {
+			return nil, status.Errorf(codes.NotFound, "tunnel map %d not found", mapID)
 		}
 	}
 
@@ -232,6 +233,21 @@ func (t *tunnel) CreateTunnel(ctx context.Context, req *saipb.CreateTunnelReques
 	for _, mapID := range uniqueMapIDs {
 		if _, ok := t.tunnelMaps[mapID]; !ok {
 			return nil, status.Errorf(codes.NotFound, "tunnel map %d not found", mapID)
+		}
+	}
+
+	if req.GetEncapEcnMode() == saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED {
+		for _, mapID := range uniqueEncapMapIDs {
+			if t.tunnelMaps[mapID] == saipb.TunnelMapType_TUNNEL_MAP_TYPE_OECN_TO_UECN {
+				return nil, status.Errorf(codes.Unimplemented, "encap ECN mappers with USER_DEFINED mode are not supported")
+			}
+		}
+	}
+	if req.GetDecapEcnMode() == saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_USER_DEFINED {
+		for _, mapID := range uniqueMapIDs {
+			if t.tunnelMaps[mapID] == saipb.TunnelMapType_TUNNEL_MAP_TYPE_UECN_OECN_TO_OECN {
+				return nil, status.Errorf(codes.Unimplemented, "decap ECN mappers with USER_DEFINED mode are not supported")
+			}
 		}
 	}
 
@@ -758,7 +774,10 @@ func (t *tunnel) buildTunnelTermActions(req *saipb.CreateTunnelTermTableEntryReq
 	if tunAttr == nil && req.GetActionTunnelId() != 0 {
 		if _, ok := t.tunnels[req.GetActionTunnelId()]; ok {
 			candidate := &saipb.CreateTunnelRequest{}
-			if err := t.mgr.PopulateAllAttributes(fmt.Sprint(req.GetActionTunnelId()), candidate); err == nil && candidate.Type != nil {
+			if err := t.mgr.PopulateAllAttributes(fmt.Sprint(req.GetActionTunnelId()), candidate); err != nil {
+				return nil, err
+			}
+			if candidate.Type != nil {
 				tunAttr = candidate
 			}
 		}
@@ -780,6 +799,8 @@ func (t *tunnel) buildTunnelTermActions(req *saipb.CreateTunnelTermTableEntryReq
 			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapECNCopyTable)).Build())
 		case saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_STANDARD, saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_UNSPECIFIED:
 			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapECNGuardTable)).Build())
+		case saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_USER_DEFINED:
+			// User-defined mode leaves inner ECN unmodified unless mapped (ECN mappers rejected in CreateTunnel).
 		}
 	}
 

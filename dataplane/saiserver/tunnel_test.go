@@ -40,6 +40,7 @@ import (
 	"github.com/openconfig/lemming/dataplane/dplaneopts"
 	"github.com/openconfig/lemming/dataplane/forwarding/fwdconfig"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdcontext"
+	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdpacket"
 	"github.com/openconfig/lemming/dataplane/forwarding/protocol/vxlan"
 	pktiopb "github.com/openconfig/lemming/dataplane/proto/packetio"
 	saipb "github.com/openconfig/lemming/dataplane/proto/sai"
@@ -1901,7 +1902,7 @@ func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
 
 	// 1. Validation, underlay VrId match, SetTunnelAttribute term reprogram + atomic rollback.
 	dplane := &fakeSwitchDataplane{}
-	c, _, stopFn := newTestTunnel(t, dplane)
+	c, mgr, stopFn := newTestTunnel(t, dplane)
 	defer stopFn()
 
 	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
@@ -1910,20 +1911,54 @@ func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
 	}); errdiff.Check(err, "InvalidArgument") != "" {
 		t.Fatalf("CreateTunnel(dscp=64) got err %v, want InvalidArgument", err)
 	}
+	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		EncapMappers: []uint64{9999},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("CreateTunnel(unknown encap mapper) got err %v, want NotFound", err)
+	}
 	vniEncapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI.Enum()})
 	must(err, "CreateTunnelMap(VRF_TO_VNI)")
 	_, err = c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
 		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
 		EncapEcnMode: saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED.Enum(), EncapMappers: []uint64{vniEncapMap.Oid},
 	})
-	must(err, "CreateTunnel(USER_DEFINED ECN with non-ECN VNI mapper)")
+	must(err, "CreateTunnel(USER_DEFINED encap ECN with non-ECN VNI mapper)")
 	ecnEncapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_OECN_TO_UECN.Enum()})
 	must(err, "CreateTunnelMap(OECN_TO_UECN)")
 	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
 		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
 		EncapEcnMode: saipb.TunnelEncapEcnMode_TUNNEL_ENCAP_ECN_MODE_USER_DEFINED.Enum(), EncapMappers: []uint64{vniEncapMap.Oid, ecnEncapMap.Oid},
 	}); errdiff.Check(err, "Unimplemented") != "" {
-		t.Fatalf("CreateTunnel(USER_DEFINED ECN with ECN mapper) got err %v, want Unimplemented", err)
+		t.Fatalf("CreateTunnel(USER_DEFINED encap ECN with ECN mapper) got err %v, want Unimplemented", err)
+	}
+	vniDecapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID.Enum()})
+	must(err, "CreateTunnelMap(VNI_TO_VRF)")
+	_, err = c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		DecapEcnMode: saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_USER_DEFINED.Enum(), DecapMappers: []uint64{vniDecapMap.Oid},
+	})
+	must(err, "CreateTunnel(USER_DEFINED decap ECN with non-ECN VNI mapper)")
+	ecnDecapMap, err := c.CreateTunnelMap(ctx, &saipb.CreateTunnelMapRequest{Type: saipb.TunnelMapType_TUNNEL_MAP_TYPE_UECN_OECN_TO_OECN.Enum()})
+	must(err, "CreateTunnelMap(UECN_OECN_TO_OECN)")
+	if _, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_VXLAN.Enum(), UnderlayInterface: proto.Uint64(10),
+		DecapEcnMode: saipb.TunnelDecapEcnMode_TUNNEL_DECAP_ECN_MODE_USER_DEFINED.Enum(), DecapMappers: []uint64{vniDecapMap.Oid, ecnDecapMap.Oid},
+	}); errdiff.Check(err, "Unimplemented") != "" {
+		t.Fatalf("CreateTunnel(USER_DEFINED decap ECN with ECN mapper) got err %v, want Unimplemented", err)
+	}
+
+	// Corrupt stored tunnel attributes to verify PopulateAllAttributes errors are propagated, not swallowed.
+	corruptTun, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
+		Type: saipb.TunnelType_TUNNEL_TYPE_IPINIP.Enum(), UnderlayInterface: proto.Uint64(10),
+	})
+	must(err, "CreateTunnel(corrupt)")
+	mgr.StoreAttributes(corruptTun.Oid, &saipb.CreateRouterInterfaceRequest{VirtualRouterId: proto.Uint64(1)})
+	if _, err := c.CreateTunnelTermTableEntry(ctx, &saipb.CreateTunnelTermTableEntryRequest{
+		TunnelType: saipb.TunnelType_TUNNEL_TYPE_IPINIP.Enum(), Type: saipb.TunnelTermTableEntryType_TUNNEL_TERM_TABLE_ENTRY_TYPE_P2MP.Enum(),
+		DstIp: []byte{20, 20, 20, 9}, ActionTunnelId: proto.Uint64(corruptTun.Oid),
+	}); errdiff.Check(err, "protoreflect error") != "" {
+		t.Fatalf("CreateTunnelTermTableEntry(corrupt tunnel attrs) got %v, want protoreflect error", err)
 	}
 
 	ipinipTun, err := c.CreateTunnel(ctx, &saipb.CreateTunnelRequest{
@@ -2204,8 +2239,21 @@ func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
 		&layers.ARP{AddrType: layers.LinkTypeEthernet, Protocol: layers.EthernetTypeIPv4, HwAddressSize: 6, ProtAddressSize: 4, Operation: layers.ARPRequest,
 			SourceHwAddress: ateMAC, SourceProtAddress: net.ParseIP("192.0.2.2").To4(), DstHwAddress: make([]byte, 6), DstProtAddress: net.ParseIP("192.0.2.1").To4()},
 	)
+	vxlanARP := wrapVXLAN("20.20.20.99", 0x03, 50, innerARP)
+	// Verify IP_VERSION[1] and IP_QOS[1] do not alias the outer IP header on ARP-over-VXLAN.
+	arpPkt, err := fwdpacket.New(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, append([]byte(nil), vxlanARP...))
+	must(err, "fwdpacket.New(vxlanARP)")
+	if got, err := arpPkt.Field(fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, 0)); err != nil || len(got) != 1 || got[0] != 4 {
+		t.Fatalf("vxlanARP IP_VERSION[0] = (%x, %v), want ([4], nil)", got, err)
+	}
+	if got, err := arpPkt.Field(fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, 1)); err == nil {
+		t.Fatalf("vxlanARP IP_VERSION[1] = %x, want error (must not alias outer IP)", got)
+	}
+	if got, err := arpPkt.Field(fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_QOS, 1)); err == nil {
+		t.Fatalf("vxlanARP IP_QOS[1] = %x, want error (must not alias outer IP)", got)
+	}
 	must(srv.InjectPacket(&fwdpb.ContextId{Id: srv.ID()}, &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(p1Resp.Oid)}},
-		fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, wrapVXLAN("20.20.20.99", 0x03, 50, innerARP), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT), "InjectPacket(ARP)")
+		fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, vxlanARP, nil, false, fwdpb.PortAction_PORT_ACTION_INPUT), "InjectPacket(ARP)")
 	select {
 	case punted := <-cpuCh:
 		arpL, ok := gopacket.NewPacket(punted, layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeARP).(*layers.ARP)
