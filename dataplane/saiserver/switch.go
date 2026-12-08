@@ -348,6 +348,8 @@ func newSwitch(mgr *attrmgr.AttrMgr, engine switchDataplaneAPI, s *grpc.Server, 
 
 	tracker := newMacTracker(dplane, opts)
 	vlan := newVlan(mgr, dplane, s)
+	ri := newRouterInterface(mgr, engine, s, tracker, vlan)
+	vlan.ri = ri
 	q := newQueue(mgr, dplane, s)
 	sg := newSchedulerGroup(mgr, dplane, s)
 	port, err := newPort(mgr, dplane, s, vlan, q, sg, opts)
@@ -374,7 +376,7 @@ func newSwitch(mgr *attrmgr.AttrMgr, engine switchDataplaneAPI, s *grpc.Server, 
 		nextHopGroup:    newNextHopGroup(mgr, engine, s),
 		nextHop:         newNextHop(mgr, engine, s),
 		route:           newRoute(mgr, engine, s),
-		routerInterface: newRouterInterface(mgr, engine, s, tracker),
+		routerInterface: ri,
 		Lag:             newLAG(mgr, engine, s),
 		tunnel:          newTunnel(mgr, engine, s),
 		udf:             newUdf(mgr, engine, s),
@@ -1634,6 +1636,7 @@ func (sw *saiSwitch) Reset() {
 	sw.port.Reset()
 	sw.hostif.Reset()
 	sw.macTracker.Reset()
+	sw.routerInterface.Reset()
 	sw.tunnel.Reset()
 }
 
