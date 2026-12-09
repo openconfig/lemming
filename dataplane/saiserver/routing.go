@@ -511,7 +511,11 @@ func (nh *nextHop) CreateNextHop(ctx context.Context, req *saipb.CreateNextHopRe
 		if len(req.Ip) == 4 {
 			headerID = fwdpb.PacketHeaderId_PACKET_HEADER_ID_IP4
 		}
-		actions = []*fwdpb.ActionDesc{}
+		actions = []*fwdpb.ActionDesc{
+			fwdconfig.Action(fwdconfig.LookupAction(innerTTLCheckTable)).Build(),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8).
+				WithFieldIDInstance(skipOuterTTLDecAttr).WithValue([]byte{0x01})).Build(),
+		}
 
 		switch tunnel.GetAttr().GetType() {
 		case saipb.TunnelType_TUNNEL_TYPE_IPINIP:
@@ -1016,14 +1020,17 @@ func (r *route) RemoveRouteEntries(ctx context.Context, re *saipb.RemoveRouteEnt
 
 type routerInterface struct {
 	saipb.UnimplementedRouterInterfaceServer
-	mgr       *attrmgr.AttrMgr
-	dataplane switchDataplaneAPI
+	mgr        *attrmgr.AttrMgr
+	dataplane  switchDataplaneAPI
+	macTracker *macTracker
+	mu         sync.Mutex
 }
 
-func newRouterInterface(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server) *routerInterface {
+func newRouterInterface(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server, tracker *macTracker) *routerInterface {
 	r := &routerInterface{
-		mgr:       mgr,
-		dataplane: dataplane,
+		mgr:        mgr,
+		dataplane:  dataplane,
+		macTracker: tracker,
 	}
 	saipb.RegisterRouterInterfaceServer(s, r)
 	return r
@@ -1045,8 +1052,10 @@ func (ri *routerInterface) CreateRouterInterface(ctx context.Context, req *saipb
 	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT:
 	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_SUB_PORT:
 		vlanID = uint16(req.GetOuterVlanId())
-	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK: // TODO: Support loopback interfaces
-		slog.WarnContext(ctx, "loopback interfaces not supported")
+	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK:
+		if err := ri.macTracker.acquire(ctx, req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
 		return &saipb.CreateRouterInterfaceResponse{Oid: id}, nil
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown interface type: %v", req.GetType())
@@ -1114,7 +1123,7 @@ func (ri *routerInterface) CreateRouterInterface(ctx context.Context, req *saipb
 		).Build()
 
 	if vlanID != 0 {
-		outReq.Entries[0].Actions = append(inReq.Entries[0].Actions,
+		outReq.Entries[0].Actions = append(outReq.Entries[0].Actions,
 			fwdconfig.Action(fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)).Build(),
 			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithValue(binary.BigEndian.AppendUint16(nil, vlanID))).Build(),
 		)
@@ -1144,6 +1153,10 @@ func (ri *routerInterface) CreateRouterInterface(ctx context.Context, req *saipb
 		return nil, err
 	}
 
+	if err := ri.macTracker.acquire(ctx, req.GetSrcMacAddress()); err != nil {
+		return nil, err
+	}
+
 	return &saipb.CreateRouterInterfaceResponse{Oid: id}, nil
 }
 
@@ -1151,28 +1164,50 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 	resp := &saipb.GetRouterInterfaceAttributeResponse{}
 	err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
 		Oid:      req.GetOid(),
-		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_PORT_ID, saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_TYPE},
+		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_TYPE},
 	}, resp)
 	if err != nil {
 		return nil, err
 	}
 
+	allAttr := &saipb.RouterInterfaceAttribute{}
+	if err := ri.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), allAttr); err != nil {
+		return nil, err
+	}
+
+	switch resp.GetAttr().GetType() {
+	case saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK:
+		if err := ri.macTracker.release(ctx, allAttr.GetSrcMacAddress()); err != nil {
+			slog.WarnContext(ctx, "failed to remove MyMacTable entry for RouterInterface", "err", err)
+		}
+		return &saipb.RemoveRouterInterfaceResponse{}, nil
+
+	}
+
+	portResp := &saipb.GetRouterInterfaceAttributeResponse{}
+	if err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
+		Oid:      req.GetOid(),
+		AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_PORT_ID},
+	}, portResp); err != nil {
+		return nil, err
+	}
+
 	var vlanID uint16
 	if resp.GetAttr().GetType() == saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_SUB_PORT {
-		resp := &saipb.GetRouterInterfaceAttributeResponse{}
+		vlanResp := &saipb.GetRouterInterfaceAttributeResponse{}
 		err := ri.mgr.PopulateAttributes(&saipb.GetRouterInterfaceAttributeRequest{
 			Oid:      req.GetOid(),
 			AttrType: []saipb.RouterInterfaceAttr{saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_OUTER_VLAN_ID},
-		}, resp)
+		}, vlanResp)
 		if err != nil {
 			return nil, err
 		}
-		vlanID = uint16(resp.GetAttr().GetOuterVlanId())
+		vlanID = uint16(vlanResp.GetAttr().GetOuterVlanId())
 	}
 
 	nid, err := ri.dataplane.ObjectNID(ctx, &fwdpb.ObjectNIDRequest{
 		ContextId: &fwdpb.ContextId{Id: ri.dataplane.ID()},
-		ObjectId:  &fwdpb.ObjectId{Id: fmt.Sprint(resp.GetAttr().GetPortId())},
+		ObjectId:  &fwdpb.ObjectId{Id: fmt.Sprint(portResp.GetAttr().GetPortId())},
 	})
 	if err != nil {
 		return nil, err
@@ -1214,10 +1249,39 @@ func (ri *routerInterface) RemoveRouterInterface(ctx context.Context, req *saipb
 		slog.WarnContext(ctx, "failed to remove SRCMACTable entry for RouterInterface", "err", err)
 	}
 
+	if err := ri.macTracker.release(ctx, allAttr.GetSrcMacAddress()); err != nil {
+		slog.WarnContext(ctx, "failed to remove MyMacTable entry for RouterInterface", "err", err)
+	}
+
 	return &saipb.RemoveRouterInterfaceResponse{}, nil
 }
 
-func (ri *routerInterface) SetRouterInterfaceAttribute(context.Context, *saipb.SetRouterInterfaceAttributeRequest) (*saipb.SetRouterInterfaceAttributeResponse, error) {
+func (ri *routerInterface) SetRouterInterfaceAttribute(ctx context.Context, req *saipb.SetRouterInterfaceAttributeRequest) (*saipb.SetRouterInterfaceAttributeResponse, error) {
+	if req.SrcMacAddress != nil {
+		ri.mu.Lock()
+		defer ri.mu.Unlock()
+		if !ri.mgr.Exists(fmt.Sprint(req.GetOid())) {
+			return nil, status.Errorf(codes.NotFound, "router interface %d not found", req.GetOid())
+		}
+		oldAttr := &saipb.RouterInterfaceAttribute{}
+		if err := ri.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), oldAttr); err != nil {
+			return nil, err
+		}
+		if oldAttr.GetType() != saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK {
+			if _, err := ri.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(ri.dataplane.ID(), SRCMACTable).AppendEntry(
+				fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetOid()))),
+				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_SRC).WithValue(req.GetSrcMacAddress()),
+			).Build()); err != nil {
+				return nil, err
+			}
+		}
+		if err := ri.macTracker.replace(ctx, oldAttr.GetSrcMacAddress(), req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
+		ri.mgr.StoreAttributes(req.GetOid(), &saipb.RouterInterfaceAttribute{
+			SrcMacAddress: req.SrcMacAddress,
+		})
+	}
 	return &saipb.SetRouterInterfaceAttributeResponse{}, nil
 }
 
@@ -1696,30 +1760,59 @@ func (h *hash) CreateHash(_ context.Context, req *saipb.CreateHashRequest) (*sai
 
 type virtualRouter struct {
 	saipb.UnimplementedVirtualRouterServer
-	mgr       *attrmgr.AttrMgr
-	dataplane switchDataplaneAPI
+	mgr        *attrmgr.AttrMgr
+	dataplane  switchDataplaneAPI
+	macTracker *macTracker
+	mu         sync.Mutex
 }
 
-func newVirtualRouter(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server) *virtualRouter {
+func newVirtualRouter(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server, tracker *macTracker) *virtualRouter {
 	vr := &virtualRouter{
-		mgr:       mgr,
-		dataplane: dataplane,
+		mgr:        mgr,
+		dataplane:  dataplane,
+		macTracker: tracker,
 	}
 	saipb.RegisterVirtualRouterServer(s, vr)
 	return vr
 }
 
-func (vr *virtualRouter) CreateVirtualRouter(context.Context, *saipb.CreateVirtualRouterRequest) (*saipb.CreateVirtualRouterResponse, error) {
+func (vr *virtualRouter) CreateVirtualRouter(ctx context.Context, req *saipb.CreateVirtualRouterRequest) (*saipb.CreateVirtualRouterResponse, error) {
 	id := vr.mgr.NextID()
+	if err := vr.macTracker.acquire(ctx, req.GetSrcMacAddress()); err != nil {
+		return nil, err
+	}
 
 	return &saipb.CreateVirtualRouterResponse{Oid: id}, nil
 }
 
-func (vr *virtualRouter) RemoveVirtualRouter(context.Context, *saipb.RemoveVirtualRouterRequest) (*saipb.RemoveVirtualRouterResponse, error) {
+func (vr *virtualRouter) RemoveVirtualRouter(ctx context.Context, req *saipb.RemoveVirtualRouterRequest) (*saipb.RemoveVirtualRouterResponse, error) {
+	attr := &saipb.VirtualRouterAttribute{}
+	if err := vr.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), attr); err == nil {
+		if err := vr.macTracker.release(ctx, attr.GetSrcMacAddress()); err != nil {
+			slog.WarnContext(ctx, "failed to remove MyMacTable entry for VirtualRouter", "err", err)
+		}
+	}
 	return &saipb.RemoveVirtualRouterResponse{}, nil
 }
 
-func (vr *virtualRouter) SetVirtualRouterAttribute(context.Context, *saipb.SetVirtualRouterAttributeRequest) (*saipb.SetVirtualRouterAttributeResponse, error) {
+func (vr *virtualRouter) SetVirtualRouterAttribute(ctx context.Context, req *saipb.SetVirtualRouterAttributeRequest) (*saipb.SetVirtualRouterAttributeResponse, error) {
+	if req.SrcMacAddress != nil {
+		vr.mu.Lock()
+		defer vr.mu.Unlock()
+		if !vr.mgr.Exists(fmt.Sprint(req.GetOid())) {
+			return nil, status.Errorf(codes.NotFound, "virtual router %d not found", req.GetOid())
+		}
+		oldAttr := &saipb.VirtualRouterAttribute{}
+		if err := vr.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), oldAttr); err != nil {
+			return nil, err
+		}
+		if err := vr.macTracker.replace(ctx, oldAttr.GetSrcMacAddress(), req.GetSrcMacAddress()); err != nil {
+			return nil, err
+		}
+		vr.mgr.StoreAttributes(req.GetOid(), &saipb.VirtualRouterAttribute{
+			SrcMacAddress: req.SrcMacAddress,
+		})
+	}
 	return &saipb.SetVirtualRouterAttributeResponse{}, nil
 }
 

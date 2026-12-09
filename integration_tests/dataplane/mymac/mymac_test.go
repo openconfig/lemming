@@ -249,6 +249,7 @@ type myMacTest struct {
 
 func TestMyMac(t *testing.T) {
 	specialMAC := "00:1A:11:17:5F:80"
+	unconfiguredMAC := "00:1A:11:17:5F:81"
 	toMACAddr := func(ma string) []byte {
 		maddr, err := net.ParseMAC(ma)
 		if err != nil {
@@ -260,18 +261,25 @@ func TestMyMac(t *testing.T) {
 	tests := []myMacTest{{
 		desc:               "Traffic passed by default",
 		clearMyMac:         false,
+		dstMAC:             unconfiguredMAC,
+		wantTrafficDropped: false,
+	}, {
+		desc:               "Traffic passed for RIF SrcMacAddress after clearing MyMac table",
+		clearMyMac:         true,
 		wantTrafficDropped: false,
 	}, {
 		desc:               "Traffic dropped with clearing MyMac table", // Remove the default entry that allows all traffic to L3.
 		clearMyMac:         true,
+		dstMAC:             unconfiguredMAC,
 		wantTrafficDropped: true,
 	}, {
 		desc:       "Traffic passed with specific allowed MAC address",
 		clearMyMac: true,
+		dstMAC:     unconfiguredMAC,
 		reqs: []*saipb.CreateMyMacRequest{{
 			Switch:         1,
 			Priority:       proto.Uint32(2010),
-			MacAddress:     toMACAddr(dutPort1.MAC),
+			MacAddress:     toMACAddr(unconfiguredMAC),
 			MacAddressMask: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 		}, {
 			Switch:         1,
@@ -283,6 +291,7 @@ func TestMyMac(t *testing.T) {
 	}, {
 		desc:       "Traffic dropped with specific allowed MAC address",
 		clearMyMac: true,
+		dstMAC:     unconfiguredMAC,
 		reqs: []*saipb.CreateMyMacRequest{{
 			Switch:         1,
 			Priority:       proto.Uint32(2010),

@@ -189,11 +189,34 @@ func (t *tunnel) buildTunnelEncapEntry(id uint64, req *saipb.CreateTunnelRequest
 	}
 
 	under := req.GetUnderlayInterface()
+	isLoopbackUnderlay := false
+	var underlayVR uint64
+	if ty := t.mgr.GetType(fmt.Sprint(under)); ty == saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE ||
+		(ty == saipb.ObjectType_OBJECT_TYPE_NULL && t.mgr.GetAttribute(fmt.Sprint(under), int32(saipb.RouterInterfaceAttr_ROUTER_INTERFACE_ATTR_TYPE)) != nil) {
+		rifAttr := &saipb.RouterInterfaceAttribute{}
+		if err := t.mgr.PopulateAllAttributes(fmt.Sprint(under), rifAttr); err == nil &&
+			rifAttr.GetType() == saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK {
+			isLoopbackUnderlay = true
+			underlayVR = rifAttr.GetVirtualRouterId()
+		}
+	}
+
+	var encapActions []*fwdpb.ActionDesc
+	if !isLoopbackUnderlay {
+		encapActions = append(encapActions, fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(under)).Build())
+	}
+	encapActions = append(encapActions, actions...)
+	if isLoopbackUnderlay {
+		encapActions = append(encapActions,
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64Value(underlayVR)).Build(),
+			fwdconfig.Action(fwdconfig.LookupAction(FIBSelectorTable)).Build(),
+		)
+	}
+
 	entry := fwdconfig.TableEntryAddRequest(t.dataplane.ID(), TunnelEncap).AppendEntry(
 		fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TUNNEL_ID).WithUint64(id))),
-		fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(under),
 	).Build()
-	entry.Entries[0].Actions = append(entry.Entries[0].Actions, actions...)
+	entry.Entries[0].Actions = encapActions
 	return entry
 }
 

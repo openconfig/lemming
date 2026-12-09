@@ -18,14 +18,17 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/openconfig/gnmi/errdiff"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 
+	"github.com/openconfig/lemming/dataplane/dplaneopts"
 	"github.com/openconfig/lemming/dataplane/forwarding/fwdconfig"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdcontext"
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdobject"
@@ -585,6 +588,28 @@ func TestCreateNextHop(t *testing.T) {
 			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NHTable}},
 			Entries: []*fwdpb.TableEntryAddRequest_Entry{{
 				Actions: []*fwdpb.ActionDesc{{
+					ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
+					Action: &fwdpb.ActionDesc_Lookup{
+						Lookup: &fwdpb.LookupActionDesc{
+							TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: innerTTLCheckTable}},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_SET,
+							FieldId: &fwdpb.PacketFieldId{
+								Field: &fwdpb.PacketField{
+									FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8,
+									Instance: skipOuterTTLDecAttr,
+								},
+							},
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
+							Value: []byte{0x01},
+						},
+					},
+				}, {
 					ActionType: fwdpb.ActionType_ACTION_TYPE_ENCAP,
 					Action: &fwdpb.ActionDesc_Encap{
 						Encap: &fwdpb.EncapActionDesc{
@@ -686,6 +711,28 @@ func TestCreateNextHop(t *testing.T) {
 			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NHTable}},
 			Entries: []*fwdpb.TableEntryAddRequest_Entry{{
 				Actions: []*fwdpb.ActionDesc{{
+					ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
+					Action: &fwdpb.ActionDesc_Lookup{
+						Lookup: &fwdpb.LookupActionDesc{
+							TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: innerTTLCheckTable}},
+						},
+					},
+				}, {
+					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
+					Action: &fwdpb.ActionDesc_Update{
+						Update: &fwdpb.UpdateActionDesc{
+							Type: fwdpb.UpdateType_UPDATE_TYPE_SET,
+							FieldId: &fwdpb.PacketFieldId{
+								Field: &fwdpb.PacketField{
+									FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_8,
+									Instance: skipOuterTTLDecAttr,
+								},
+							},
+							Field: &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
+							Value: []byte{0x01},
+						},
+					},
+				}, {
 					ActionType: fwdpb.ActionType_ACTION_TYPE_UPDATE,
 					Action: &fwdpb.ActionDesc_Update{
 						Update: &fwdpb.UpdateActionDesc{
@@ -1497,7 +1544,9 @@ func TestCreateRouterInterface(t *testing.T) {
 			dplane := &fakeSwitchDataplane{
 				ctx: fwdcontext.New("foo", "foo"),
 			}
-			dplane.ctx.Objects.Insert(&fwdobject.Base{}, &fwdpb.ObjectId{Id: "10"})
+			if err := dplane.ctx.Objects.Insert(&fwdobject.Base{}, &fwdpb.ObjectId{Id: "10"}); err != nil {
+		t.Fatalf("Objects.Insert failed: %v", err)
+	}
 			c, _, stopFn := newTestRouterInterface(t, dplane)
 			defer stopFn()
 			_, gotErr := c.CreateRouterInterface(context.TODO(), tt.req)
@@ -1676,7 +1725,7 @@ func newTestRoute(t testing.TB, api switchDataplaneAPI) (saipb.RouteClient, *att
 
 func newTestRouterInterface(t testing.TB, api switchDataplaneAPI) (saipb.RouterInterfaceClient, *attrmgr.AttrMgr, func()) {
 	conn, mgr, stopFn := newTestServer(t, func(mgr *attrmgr.AttrMgr, srv *grpc.Server) {
-		newRouterInterface(mgr, api, srv)
+		newRouterInterface(mgr, api, srv, nil)
 	})
 	return saipb.NewRouterInterfaceClient(conn), mgr, stopFn
 }
@@ -1687,3 +1736,321 @@ func newTestHash(t testing.TB, api switchDataplaneAPI) (saipb.HashClient, *attrm
 	})
 	return saipb.NewHashClient(conn), mgr, stopFn
 }
+
+func TestLoopbackRouterInterfaceAndMyMacRefCount(t *testing.T) {
+	dplane := &fakeSwitchDataplane{
+		ctx: fwdcontext.New("foo", "foo"),
+	}
+	if err := dplane.ctx.Objects.Insert(&fwdobject.Base{}, &fwdpb.ObjectId{Id: "10"}); err != nil {
+		t.Fatalf("Objects.Insert failed: %v", err)
+	}
+
+	var swCli saipb.SwitchClient
+	var vrCli saipb.VirtualRouterClient
+	var riCli saipb.RouterInterfaceClient
+	conn, mgr, stopFn := newTestServer(t, func(mgr *attrmgr.AttrMgr, srv *grpc.Server) {
+		sw, err := newSwitch(mgr, dplane, srv, &dplaneopts.Options{})
+		if err != nil {
+			t.Fatalf("newSwitch failed: %v", err)
+		}
+		_ = sw
+	})
+	defer stopFn()
+	swCli = saipb.NewSwitchClient(conn)
+	vrCli = saipb.NewVirtualRouterClient(conn)
+	riCli = saipb.NewRouterInterfaceClient(conn)
+
+	ctx := context.Background()
+	macA := []byte{0x02, 0x00, 0x11, 0x22, 0x33, 0x44}
+	macB := []byte{0x02, 0x00, 0x55, 0x66, 0x77, 0x88}
+
+	swResp, err := swCli.CreateSwitch(ctx, &saipb.CreateSwitchRequest{SrcMacAddress: macA})
+	if err != nil {
+		t.Fatalf("CreateSwitch failed: %v", err)
+	}
+	countMyMacAdds := func(mac []byte) int {
+		cnt := 0
+		for _, r := range dplane.gotEntryAddReqs {
+			if r.GetTableId().GetObjectId().GetId() == MyMacTable {
+				fields := r.GetEntryDesc().GetFlow().GetFields()
+				if len(fields) > 0 && cmp.Equal(fields[0].GetBytes(), mac) {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+	countMyMacRemoves := func(mac []byte) int {
+		cnt := 0
+		for _, r := range dplane.gotEntryRemoveReqs {
+			if r.GetTableId().GetObjectId().GetId() == MyMacTable {
+				fields := r.GetEntryDesc().GetFlow().GetFields()
+				if len(fields) > 0 && cmp.Equal(fields[0].GetBytes(), mac) {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+
+	if got := countMyMacAdds(macA); got != 1 {
+		t.Fatalf("after CreateSwitch(macA): got %d MyMacTable adds, want 1", got)
+	}
+
+	// Create VR with same macA -> ref count 2, no second TableEntryAdd.
+	vrResp, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{
+		Switch:        swResp.Oid,
+		SrcMacAddress: macA,
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualRouter failed: %v", err)
+	}
+	if got := countMyMacAdds(macA); got != 1 {
+		t.Fatalf("after CreateVirtualRouter(macA): got %d MyMacTable adds, want 1", got)
+	}
+
+	// Create loopback RIF with same macA -> ref count 3, no ObjectNID call.
+	nidBefore := len(dplane.gotObjectNIDReqs)
+	loResp, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch:          swResp.Oid,
+		VirtualRouterId: proto.Uint64(vrResp.Oid),
+		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK.Enum(),
+		SrcMacAddress:   macA,
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterInterface(LOOPBACK) failed: %v", err)
+	}
+	if got := len(dplane.gotObjectNIDReqs); got != nidBefore {
+		t.Fatalf("CreateRouterInterface(LOOPBACK) made unexpected ObjectNID calls: %d", got-nidBefore)
+	}
+
+	// Create port RIF with macA -> ref count 4.
+	portRifResp, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch:          swResp.Oid,
+		VirtualRouterId: proto.Uint64(vrResp.Oid),
+		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+		PortId:          proto.Uint64(10),
+		SrcMacAddress:   macA,
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterInterface(PORT) failed: %v", err)
+	}
+
+	// SetRouterInterfaceAttribute on port RIF from macA -> macB:
+	// macA still has refs (3), so not removed; macB transitions 0->1 -> added!
+	if _, err := riCli.SetRouterInterfaceAttribute(ctx, &saipb.SetRouterInterfaceAttributeRequest{
+		Oid:           portRifResp.Oid,
+		SrcMacAddress: macB,
+	}); err != nil {
+		t.Fatalf("SetRouterInterfaceAttribute failed: %v", err)
+	}
+	if got := countMyMacAdds(macB); got != 1 {
+		t.Fatalf("after SetRouterInterfaceAttribute(macB): got %d adds for macB, want 1", got)
+	}
+	if got := countMyMacRemoves(macA); got != 0 {
+		t.Fatalf("after SetRouterInterfaceAttribute(macB): macA prematurely removed (%d)", got)
+	}
+	// Verify SRCMACTable updated for port RIF.
+	var lastSrcMac []byte
+	for _, r := range dplane.gotEntryAddReqs {
+		if r.GetTableId().GetObjectId().GetId() == SRCMACTable {
+			lastSrcMac = r.GetEntries()[0].GetActions()[0].GetUpdate().GetValue()
+		}
+	}
+	if !cmp.Equal(lastSrcMac, macB) {
+		t.Fatalf("SRCMACTable not updated to macB: got %x, want %x", lastSrcMac, macB)
+	}
+	// Verify persisted attribute in mgr.
+	riAttr := &saipb.RouterInterfaceAttribute{}
+	if err := mgr.PopulateAllAttributes(fmt.Sprint(portRifResp.Oid), riAttr); err != nil {
+		t.Fatal(err)
+	}
+	if !cmp.Equal(riAttr.GetSrcMacAddress(), macB) {
+		t.Fatalf("persisted RIF SrcMacAddress = %x, want %x", riAttr.GetSrcMacAddress(), macB)
+	}
+
+	// Remove port RIF -> macB transitions 1->0 -> removed!
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: portRifResp.Oid}); err != nil {
+		t.Fatalf("RemoveRouterInterface(PORT) failed: %v", err)
+	}
+	if got := countMyMacRemoves(macB); got != 1 {
+		t.Fatalf("after RemoveRouterInterface(PORT): got %d removes for macB, want 1", got)
+	}
+
+	// Remove loopback RIF -> no ObjectNID call on PortId=0, ref count 3->2, macA NOT removed.
+	nidBefore = len(dplane.gotObjectNIDReqs)
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: loResp.Oid}); err != nil {
+		t.Fatalf("RemoveRouterInterface(LOOPBACK) failed: %v", err)
+	}
+	if got := len(dplane.gotObjectNIDReqs); got != nidBefore {
+		t.Fatalf("RemoveRouterInterface(LOOPBACK) made unexpected ObjectNID calls")
+	}
+	if got := countMyMacRemoves(macA); got != 0 {
+		t.Fatalf("macA prematurely removed after loopback RIF removal")
+	}
+
+	// SetSwitchAttribute to macB and RemoveVirtualRouter -> macA transitions 2->1->0 -> removed!
+	if _, err := swCli.SetSwitchAttribute(ctx, &saipb.SetSwitchAttributeRequest{
+		Oid:           swResp.Oid,
+		SrcMacAddress: macB,
+	}); err != nil {
+		t.Fatalf("SetSwitchAttribute failed: %v", err)
+	}
+	if got := countMyMacRemoves(macA); got != 0 {
+		t.Fatalf("macA prematurely removed while VR still holds it")
+	}
+	if _, err := vrCli.RemoveVirtualRouter(ctx, &saipb.RemoveVirtualRouterRequest{Oid: vrResp.Oid}); err != nil {
+		t.Fatalf("RemoveVirtualRouter failed: %v", err)
+	}
+	if got := countMyMacRemoves(macA); got != 1 {
+		t.Fatalf("after RemoveVirtualRouter: got %d removes for macA, want 1", got)
+	}
+
+	// I-2: Set*Attribute on removed/missing OIDs must return NotFound and NOT leak MyMac refs.
+	addsBefore := len(dplane.gotEntryAddReqs)
+	if _, err := riCli.SetRouterInterfaceAttribute(ctx, &saipb.SetRouterInterfaceAttributeRequest{
+		Oid:           loResp.Oid,
+		SrcMacAddress: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetRouterInterfaceAttribute(removed) got err %v, want NotFound", err)
+	}
+	if _, err := vrCli.SetVirtualRouterAttribute(ctx, &saipb.SetVirtualRouterAttributeRequest{
+		Oid:           vrResp.Oid,
+		SrcMacAddress: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetVirtualRouterAttribute(removed) got err %v, want NotFound", err)
+	}
+	if _, err := swCli.SetSwitchAttribute(ctx, &saipb.SetSwitchAttributeRequest{
+		Oid:           99999,
+		SrcMacAddress: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x99},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetSwitchAttribute(missing) got err %v, want NotFound", err)
+	}
+	if len(dplane.gotEntryAddReqs) != addsBefore {
+		t.Fatalf("dead OID Set*Attribute mutated dataplane entries: got %d adds, want 0", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+
+	// I-3: Failed RemoveRouterInterface must NOT release MyMac prematurely.
+	if err := dplane.ctx.Objects.Insert(&fwdobject.Base{}, &fwdpb.ObjectId{Id: "11"}); err != nil {
+		t.Fatalf("Objects.Insert(11) failed: %v", err)
+	}
+	macC := []byte{0x02, 0x00, 0x99, 0xaa, 0xbb, 0xcc}
+	vrC, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid, SrcMacAddress: macC})
+	if err != nil {
+		t.Fatalf("CreateVirtualRouter(macC) failed: %v", err)
+	}
+	portRif, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch:          swResp.Oid,
+		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+		PortId:          proto.Uint64(11),
+		VirtualRouterId: proto.Uint64(vrC.Oid),
+		SrcMacAddress:   macC,
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterInterface(port) failed: %v", err)
+	}
+	// Simulate ObjectNID failure on RemoveRouterInterface: macC must NOT be released prematurely.
+	dplane.objectNIDErr = fmt.Errorf("injected ObjectNID error")
+	removesBefore := countMyMacRemoves(macC)
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: portRif.Oid}); err == nil {
+		t.Fatalf("expected RemoveRouterInterface to fail on injected ObjectNID error")
+	}
+	if got := countMyMacRemoves(macC); got != removesBefore {
+		t.Fatalf("failed RemoveRouterInterface released macC prematurely: got %d, want %d", got, removesBefore)
+	}
+	// Clear error and retry RemoveRouterInterface: macC must still be held by vrC until vrC is removed.
+	dplane.objectNIDErr = nil
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: portRif.Oid}); err != nil {
+		t.Fatalf("retry RemoveRouterInterface failed: %v", err)
+	}
+	if got := countMyMacRemoves(macC); got != removesBefore {
+		t.Fatalf("macC still held by vrC, expected 0 new removes, got %d", got-removesBefore)
+	}
+	if _, err := vrCli.RemoveVirtualRouter(ctx, &saipb.RemoveVirtualRouterRequest{Oid: vrC.Oid}); err != nil {
+		t.Fatalf("RemoveVirtualRouter(vrC) failed: %v", err)
+	}
+	if got := countMyMacRemoves(macC); got != removesBefore+1 {
+		t.Fatalf("expected macC final release after vrC removed, got %d removes", got)
+	}
+}
+
+func TestSetVirtualRouterAttributeDefaultAndAttrless(t *testing.T) {
+	ctx := context.Background()
+	rmgr := attrmgr.New()
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(rmgr.Interceptor))
+	if _, err := New(ctx, rmgr, grpcSrv, &dplaneopts.Options{}); err != nil {
+		t.Fatalf("saiserver.New() failed: %v", err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	swCli := saipb.NewSwitchClient(conn)
+	vrCli := saipb.NewVirtualRouterClient(conn)
+	swResp, err := swCli.CreateSwitch(ctx, &saipb.CreateSwitchRequest{InitSwitch: proto.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	swAttr, err := swCli.GetSwitchAttribute(ctx, &saipb.GetSwitchAttributeRequest{
+		Oid:      swResp.Oid,
+		AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultVR := swAttr.GetAttr().GetDefaultVirtualRouterId()
+
+	// Default VR is created without attribute fields; SetVirtualRouterAttribute must succeed.
+	if _, err := vrCli.SetVirtualRouterAttribute(ctx, &saipb.SetVirtualRouterAttributeRequest{
+		Oid:           defaultVR,
+		SrcMacAddress: []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01},
+	}); err != nil {
+		t.Fatalf("SetVirtualRouterAttribute(defaultVR) failed: %v", err)
+	}
+
+	// Attr-less user VR must also accept SetVirtualRouterAttribute, and return NotFound after removal.
+	attrlessVR1, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vrCli.SetVirtualRouterAttribute(ctx, &saipb.SetVirtualRouterAttributeRequest{
+		Oid:           attrlessVR1.Oid,
+		SrcMacAddress: []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02},
+	}); err != nil {
+		t.Fatalf("SetVirtualRouterAttribute(attrlessVR1) failed: %v", err)
+	}
+	if _, err := vrCli.RemoveVirtualRouter(ctx, &saipb.RemoveVirtualRouterRequest{Oid: attrlessVR1.Oid}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vrCli.SetVirtualRouterAttribute(ctx, &saipb.SetVirtualRouterAttributeRequest{
+		Oid:           attrlessVR1.Oid,
+		SrcMacAddress: []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetVirtualRouterAttribute(removed VR1) got %v, want NotFound", err)
+	}
+
+	// Removing an attr-less VR that never had attributes stored must also delete its idToType so Set returns NotFound.
+	attrlessVR2, err := vrCli.CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: swResp.Oid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vrCli.RemoveVirtualRouter(ctx, &saipb.RemoveVirtualRouterRequest{Oid: attrlessVR2.Oid}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vrCli.SetVirtualRouterAttribute(ctx, &saipb.SetVirtualRouterAttributeRequest{
+		Oid:           attrlessVR2.Oid,
+		SrcMacAddress: []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x04},
+	}); errdiff.Check(err, "NotFound") != "" {
+		t.Fatalf("SetVirtualRouterAttribute(removed attrless VR2) got %v, want NotFound", err)
+	}
+}
+
