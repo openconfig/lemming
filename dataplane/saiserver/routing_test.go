@@ -1725,7 +1725,7 @@ func newTestRoute(t testing.TB, api switchDataplaneAPI) (saipb.RouteClient, *att
 
 func newTestRouterInterface(t testing.TB, api switchDataplaneAPI) (saipb.RouterInterfaceClient, *attrmgr.AttrMgr, func()) {
 	conn, mgr, stopFn := newTestServer(t, func(mgr *attrmgr.AttrMgr, srv *grpc.Server) {
-		newRouterInterface(mgr, api, srv, nil)
+		newRouterInterface(mgr, api, srv, nil, nil)
 	})
 	return saipb.NewRouterInterfaceClient(conn), mgr, stopFn
 }
@@ -1971,6 +1971,132 @@ func TestLoopbackRouterInterfaceAndMyMacRefCount(t *testing.T) {
 	}
 	if got := countMyMacRemoves(macC); got != removesBefore+1 {
 		t.Fatalf("expected macC final release after vrC removed, got %d removes", got)
+	}
+}
+
+func TestVlanRouterInterface(t *testing.T) {
+	dplane := &fakeSwitchDataplane{
+		ctx: fwdcontext.New("foo", "foo"),
+	}
+	conn, mgr, stopFn := newTestServer(t, func(mgr *attrmgr.AttrMgr, srv *grpc.Server) {
+		if _, err := newSwitch(mgr, dplane, srv, &dplaneopts.Options{}); err != nil {
+			t.Fatalf("newSwitch failed: %v", err)
+		}
+	})
+	defer stopFn()
+	vlanCli := saipb.NewVlanClient(conn)
+	brCli := saipb.NewBridgeClient(conn)
+	riCli := saipb.NewRouterInterfaceClient(conn)
+
+	ctx := context.Background()
+	mgr.StoreAttributes(1, &saipb.SwitchAttribute{DefaultStpInstId: proto.Uint64(99)})
+
+	bp1, err := brCli.CreateBridgePort(ctx, &saipb.CreateBridgePortRequest{PortId: proto.Uint64(11)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp2, err := brCli.CreateBridgePort(ctx, &saipb.CreateBridgePortRequest{PortId: proto.Uint64(12)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vlanResp, err := vlanCli.CreateVlan(ctx, &saipb.CreateVlanRequest{Switch: 1, VlanId: proto.Uint32(100)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: CreateVlanMember (untagged) BEFORE CreateRouterInterface(VLAN).
+	if _, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch:          1,
+		VlanId:          proto.Uint64(vlanResp.Oid),
+		BridgePortId:    proto.Uint64(bp1.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_UNTAGGED.Enum(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	smac := []byte{0x02, 0x00, 0xaa, 0xbb, 0xcc, 0x01}
+	rifResp, err := riCli.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch:          1,
+		VirtualRouterId: proto.Uint64(5),
+		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_VLAN.Enum(),
+		VlanId:          proto.Uint64(vlanResp.Oid),
+		SrcMacAddress:   smac,
+	})
+	if err != nil {
+		t.Fatalf("CreateRouterInterface(VLAN) failed: %v", err)
+	}
+
+	// Case 2: CreateVlanMember (tagged) AFTER CreateRouterInterface(VLAN).
+	m2Resp, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch:          1,
+		VlanId:          proto.Uint64(vlanResp.Oid),
+		BridgePortId:    proto.Uint64(bp2.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED.Enum(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify inputIfaceTable received entries for port 11 (tag 0) and port 12 (tag 100).
+	var gotPort11Tag0, gotPort12Tag100 bool
+	for _, r := range dplane.gotEntryAddReqs {
+		if r.GetTableId().GetObjectId().GetId() == inputIfaceTable {
+			fields := r.GetEntries()[0].GetEntryDesc().GetExact().GetFields()
+			portNID := binary.BigEndian.Uint64(fields[0].GetBytes())
+			vlanTag := binary.BigEndian.Uint16(fields[1].GetBytes())
+			if portNID == 11 && vlanTag == 0 {
+				gotPort11Tag0 = true
+			}
+			if portNID == 12 && vlanTag == 100 {
+				gotPort12Tag100 = true
+			}
+		}
+	}
+	if !gotPort11Tag0 || !gotPort12Tag100 {
+		t.Fatalf("missing VLAN RIF table entries: port11Tag0=%v port12Tag100=%v", gotPort11Tag0, gotPort12Tag100)
+	}
+
+	// I-7: Trunk port bp2 can belong to multiple TAGGED VLANs simultaneously.
+	vlan200Resp, err := vlanCli.CreateVlan(ctx, &saipb.CreateVlanRequest{Switch: 1, VlanId: proto.Uint32(200)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2Vlan200Resp, err := vlanCli.CreateVlanMember(ctx, &saipb.CreateVlanMemberRequest{
+		Switch:          1,
+		VlanId:          proto.Uint64(vlan200Resp.Oid),
+		BridgePortId:    proto.Uint64(bp2.Oid),
+		VlanTaggingMode: saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED.Enum(),
+	})
+	if err != nil {
+		t.Fatalf("CreateVlanMember(tagged bp2 on vlan 200) failed: %v", err)
+	}
+	v100Attr := &saipb.VlanAttribute{}
+	if err := mgr.PopulateAllAttributes(fmt.Sprint(vlanResp.Oid), v100Attr); err != nil {
+		t.Fatal(err)
+	}
+	if len(v100Attr.GetMemberList()) != 2 {
+		t.Fatalf("VLAN 100 lost member when bp2 added as TAGGED to VLAN 200: got %v", v100Attr.GetMemberList())
+	}
+	if _, err := vlanCli.RemoveVlanMember(ctx, &saipb.RemoveVlanMemberRequest{Oid: m2Vlan200Resp.Oid}); err != nil {
+		t.Fatalf("RemoveVlanMember(m2Vlan200) failed: %v", err)
+	}
+
+	// Remove tagged member, then remove VLAN RIF and check clean teardown.
+	if _, err := vlanCli.RemoveVlanMember(ctx, &saipb.RemoveVlanMemberRequest{Oid: m2Resp.Oid}); err != nil {
+		t.Fatalf("RemoveVlanMember failed: %v", err)
+	}
+	if _, err := riCli.RemoveRouterInterface(ctx, &saipb.RemoveRouterInterfaceRequest{Oid: rifResp.Oid}); err != nil {
+		t.Fatalf("RemoveRouterInterface(VLAN) failed: %v", err)
+	}
+	removedTables := map[string]bool{}
+	for _, r := range dplane.gotEntryRemoveReqs {
+		removedTables[r.GetTableId().GetObjectId().GetId()] = true
+	}
+	for _, tbl := range []string{inputIfaceTable, outputIfaceTable, IngressVRFTable, SRCMACTable, MyMacTable} {
+		if !removedTables[tbl] {
+			t.Errorf("expected removal in table %s", tbl)
+		}
 	}
 }
 
