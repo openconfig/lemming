@@ -270,21 +270,33 @@ var (
 	etherTypeARP  = []byte{0x08, 0x06}
 	udldDstMAC    = []byte{0x01, 0x00, 0x0C, 0xCC, 0xCC, 0xCC}
 	etherTypeLLDP = []byte{0x88, 0xcc}
-	ndDstMAC      = []byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x00} // Neighbor Discovery is generic IPv6 multicast MAC.
-	ndDstMACMask  = []byte{0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}
 	lacpDstMAC    = []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x02}
 )
 
 const (
-	bgpPort          = 179
-	dhcpServerPort   = 67
-	dhcpClientPort   = 68
-	dhcpv6ServerPort = 547
-	dhcpv6ClientPort = 546
-	ipProtoUDP       = 17
-	trapTableID      = "trap-table"
-	wildcardPortID   = 0
+	bgpPort                     = 179
+	dhcpServerPort              = 67
+	dhcpClientPort              = 68
+	dhcpv6ServerPort            = 547
+	dhcpv6ClientPort            = 546
+	ipProtoUDP                  = 17
+	ipProtoICMPv6               = 58
+	icmpv6RouterSolicitation    = 133
+	icmpv6RouterAdvertisement   = 134
+	icmpv6NeighborSolicitation  = 135
+	icmpv6NeighborAdvertisement = 136
+	icmpv6Redirect              = 137
+	trapTableID                 = "trap-table"
+	wildcardPortID              = 0
 )
+
+var icmpv6NDTypes = []byte{
+	icmpv6RouterSolicitation,
+	icmpv6RouterAdvertisement,
+	icmpv6NeighborSolicitation,
+	icmpv6NeighborAdvertisement,
+	icmpv6Redirect,
+}
 
 func (hostif *hostif) CreateHostifTrap(ctx context.Context, req *saipb.CreateHostifTrapRequest) (*saipb.CreateHostifTrapResponse, error) {
 	id := hostif.mgr.NextID()
@@ -312,9 +324,16 @@ func (hostif *hostif) CreateHostifTrap(ctx context.Context, req *saipb.CreateHos
 			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_TYPE).
 				WithBytes(etherTypeLLDP, []byte{0xFF, 0xFF}))))
 	case saipb.HostifTrapType_HOSTIF_TRAP_TYPE_IPV6_NEIGHBOR_DISCOVERY:
-		fwdReq.AppendEntry(fwdconfig.EntryDesc(fwdconfig.FlowEntry(
-			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).
-				WithBytes(ndDstMAC, ndDstMACMask))))
+		for _, icmpType := range icmpv6NDTypes {
+			fwdReq.AppendEntry(fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION).
+					WithBytes([]byte{ipVersion6}, []byte{0xFF}),
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).
+					WithBytes([]byte{ipProtoICMPv6}, []byte{0xFF}),
+				fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ICMP_TYPE).
+					WithBytes([]byte{icmpType}, []byte{0xFF}),
+			)))
+		}
 	case saipb.HostifTrapType_HOSTIF_TRAP_TYPE_LACP:
 		fwdReq.AppendEntry(fwdconfig.EntryDesc(fwdconfig.FlowEntry(
 			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).
@@ -375,8 +394,22 @@ func (hostif *hostif) CreateHostifTrap(ctx context.Context, req *saipb.CreateHos
 	addReq := fwdReq.Build()
 	act := computePacketAction(req.GetPacketAction())
 	trapIDAct := fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TRAP_ID).WithUint64Value(id)).Build()
+	var tailActions []*fwdpb.ActionDesc
+	switch req.GetPacketAction() {
+	case saipb.PacketAction_PACKET_ACTION_TRAP, saipb.PacketAction_PACKET_ACTION_DROP, saipb.PacketAction_PACKET_ACTION_DENY:
+		// trap-table runs in PreIngressActionTable before MyMacTable -> FIBSelectorTable.
+		// For terminating actions (TRAP/DROP/DENY), getL2Pipeline() runs IngressActionTable
+		// (preserving P4RT ActionSetUserTrapId, security ACL DENY, and ACL counters) and
+		// outputTable + ACTION_TYPE_OUTPUT before MyMacTable -> FIBSelectorTable.
+		// The trailing DropAction() acts as a hard termination barrier so execution can never
+		// fall through back into MyMacTable if ACTION_TYPE_OUTPUT returns CONTINUE (no output
+		// port set).
+
+		tailActions = append(getL2Pipeline(), fwdconfig.Action(fwdconfig.DropAction()).Build())
+	}
 	for i := range addReq.Entries {
 		addReq.Entries[i].Actions = append(addReq.Entries[i].Actions, act, trapIDAct)
+		addReq.Entries[i].Actions = append(addReq.Entries[i].Actions, tailActions...)
 	}
 
 	if _, err := hostif.dataplane.TableEntryAdd(ctx, addReq); err != nil {
