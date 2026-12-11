@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -475,6 +477,33 @@ func wantDHCPTrapReq(trapID uint64, ports ...uint16) *fwdpb.TableEntryAddRequest
 	trapIDAct := fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TRAP_ID).WithUint64Value(trapID)).Build()
 	for i := range req.Entries {
 		req.Entries[i].Actions = append(req.Entries[i].Actions, act, trapIDAct)
+		req.Entries[i].Actions = append(req.Entries[i].Actions, getL2Pipeline()...)
+		req.Entries[i].Actions = append(req.Entries[i].Actions, fwdconfig.Action(fwdconfig.DropAction()).Build())
+	}
+	return req
+}
+
+func wantNDv6TrapReq(trapID uint64, packetAction saipb.PacketAction) *fwdpb.TableEntryAddRequest {
+	fwdReq := fwdconfig.TableEntryAddRequest("foo", trapTableID)
+	for _, icmpType := range icmpv6NDTypes {
+		fwdReq.AppendEntry(fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION).
+				WithBytes([]byte{ipVersion6}, []byte{0xFF}),
+			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO).
+				WithBytes([]byte{ipProtoICMPv6}, []byte{0xFF}),
+			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ICMP_TYPE).
+				WithBytes([]byte{icmpType}, []byte{0xFF}),
+		)))
+	}
+	req := fwdReq.Build()
+	act := computePacketAction(packetAction)
+	trapIDAct := fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_TRAP_ID).WithUint64Value(trapID)).Build()
+	for i := range req.Entries {
+		req.Entries[i].Actions = append(req.Entries[i].Actions, act, trapIDAct)
+		if packetAction == saipb.PacketAction_PACKET_ACTION_TRAP {
+			req.Entries[i].Actions = append(req.Entries[i].Actions, getL2Pipeline()...)
+			req.Entries[i].Actions = append(req.Entries[i].Actions, fwdconfig.Action(fwdconfig.DropAction()).Build())
+		}
 	}
 	return req
 }
@@ -550,6 +579,28 @@ func TestCreateHostifTrap(t *testing.T) {
 			Oid: 1,
 		},
 		wantReq: wantDHCPTrapReq(1, dhcpv6ServerPort, dhcpv6ClientPort),
+	}, {
+		desc: "ipv6 neighbor discovery trap",
+		req: &saipb.CreateHostifTrapRequest{
+			Switch:       1,
+			TrapType:     saipb.HostifTrapType_HOSTIF_TRAP_TYPE_IPV6_NEIGHBOR_DISCOVERY.Enum(),
+			PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+		},
+		want: &saipb.CreateHostifTrapResponse{
+			Oid: 1,
+		},
+		wantReq: wantNDv6TrapReq(1, saipb.PacketAction_PACKET_ACTION_TRAP),
+	}, {
+		desc: "ipv6 neighbor discovery copy",
+		req: &saipb.CreateHostifTrapRequest{
+			Switch:       1,
+			TrapType:     saipb.HostifTrapType_HOSTIF_TRAP_TYPE_IPV6_NEIGHBOR_DISCOVERY.Enum(),
+			PacketAction: saipb.PacketAction_PACKET_ACTION_COPY.Enum(),
+		},
+		want: &saipb.CreateHostifTrapResponse{
+			Oid: 1,
+		},
+		wantReq: wantNDv6TrapReq(1, saipb.PacketAction_PACKET_ACTION_COPY),
 	}}
 	for _, tt := range tests {
 		t.Run(tt.desc, func(t *testing.T) {
@@ -645,4 +696,295 @@ func newTestHostif(t testing.TB, api switchDataplaneAPI) (*hostifClient, *attrmg
 		HostifClient:   saipb.NewHostifClient(conn),
 		PacketIOClient: pktiopb.NewPacketIOClient(conn),
 	}, mgr, stopFn
+}
+
+type hostifE2EEnv struct {
+	t                               *testing.T
+	ctx                             context.Context
+	conn                            *grpc.ClientConn
+	srv                             *Server
+	swID, vrID, p1ID, p2ID, p2RIFID uint64
+	p1HostifID                      uint64
+	routerMAC, srcMAC               net.HardwareAddr
+	p2Port                          *capturingFakePort
+	cpuCh                           chan *pktiopb.PacketOut
+	swClient                        saipb.SwitchClient
+	hostifClient                    saipb.HostifClient
+}
+
+func (e *hostifE2EEnv) must(err error, msg string) {
+	e.t.Helper()
+	if err != nil {
+		e.t.Fatalf("%s: %v", msg, err)
+	}
+}
+
+func (e *hostifE2EEnv) mustOK(_ any, err error) {
+	e.t.Helper()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *hostifE2EEnv) mustOID(resp interface{ GetOid() uint64 }, err error) uint64 {
+	e.t.Helper()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return resp.GetOid()
+}
+
+func newHostifE2EEnv(t *testing.T) *hostifE2EEnv {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	e := &hostifE2EEnv{
+		t:         t,
+		ctx:       ctx,
+		routerMAC: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		srcMAC:    net.HardwareAddr{0x02, 0x00, 0xaa, 0x00, 0x00, 0x01},
+		cpuCh:     make(chan *pktiopb.PacketOut, 16),
+	}
+
+	mgr := attrmgr.New()
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(mgr.Interceptor))
+	var err error
+	e.srv, err = New(ctx, mgr, grpcSrv, &dplaneopts.Options{PortType: fwdpb.PortType_PORT_TYPE_FAKE})
+	e.must(err, "saiserver.New")
+
+	fwdCtx, err := e.srv.FindContext(&fwdpb.ContextId{Id: e.srv.ID()})
+	e.must(err, "FindContext")
+	portMgr := &capturingFakePortMgr{}
+	fwdCtx.FakePortManager = portMgr
+	t.Cleanup(portMgr.Close)
+
+	fwdCtx.Lock()
+	err = fwdCtx.SetCPUPortSink(func(po *pktiopb.PacketOut) error {
+		e.cpuCh <- proto.Clone(po).(*pktiopb.PacketOut)
+		return nil
+	}, func() {})
+	fwdCtx.Unlock()
+	e.must(err, "SetCPUPortSink")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	e.must(err, "net.Listen")
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	e.conn, err = grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	e.must(err, "grpc.NewClient")
+	t.Cleanup(func() { _ = e.conn.Close() })
+
+	e.swClient = saipb.NewSwitchClient(e.conn)
+	e.hostifClient = saipb.NewHostifClient(e.conn)
+	portClient := saipb.NewPortClient(e.conn)
+	rifClient := saipb.NewRouterInterfaceClient(e.conn)
+
+	// Start HostPortControl stream so CreateHostif succeeds.
+	pc, err := pktiopb.NewPacketIOClient(e.conn).HostPortControl(ctx)
+	e.must(err, "HostPortControl")
+	e.must(pc.Send(&pktiopb.HostPortControlRequest{Msg: &pktiopb.HostPortControlRequest_Init{}}), "HostPortControl init")
+	go func() {
+		for {
+			if _, err := pc.Recv(); err != nil {
+				return
+			}
+			_ = pc.Send(&pktiopb.HostPortControlRequest{
+				Msg: &pktiopb.HostPortControlRequest_Status{Status: &statuspb.Status{Code: int32(codes.OK)}},
+			})
+		}
+	}()
+
+	e.swID = e.mustOID(e.swClient.CreateSwitch(ctx, &saipb.CreateSwitchRequest{InitSwitch: proto.Bool(true), SrcMacAddress: e.routerMAC}))
+	e.vrID = e.mustOID(saipb.NewVirtualRouterClient(e.conn).CreateVirtualRouter(ctx, &saipb.CreateVirtualRouterRequest{Switch: e.swID}))
+
+	for i, mac := range []net.HardwareAddr{e.routerMAC, {0x02, 0x00, 0x00, 0x00, 0x00, 0x02}} {
+		pID := e.mustOID(portClient.CreatePort(ctx, &saipb.CreatePortRequest{Switch: e.swID, HwLaneList: []uint32{uint32(i + 1)}, AdminState: proto.Bool(true)}))
+		rID := e.mustOID(rifClient.CreateRouterInterface(ctx, &saipb.CreateRouterInterfaceRequest{
+			Switch: e.swID, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+			PortId: proto.Uint64(pID), VirtualRouterId: proto.Uint64(e.vrID), SrcMacAddress: mac,
+		}))
+		if i == 0 {
+			e.p1ID = pID
+		} else {
+			e.p2ID, e.p2RIFID = pID, rID
+		}
+	}
+
+	portMgr.mu.Lock()
+	e.p2Port = portMgr.ports["2"]
+	portMgr.mu.Unlock()
+	e.p1HostifID = e.createNetdevHostif(e.p1ID, "eth1")
+	return e
+}
+
+func (e *hostifE2EEnv) createNetdevHostif(objID uint64, name string) uint64 {
+	e.t.Helper()
+	for i := 0; i < 50; i++ {
+		resp, err := e.hostifClient.CreateHostif(e.ctx, &saipb.CreateHostifRequest{
+			Switch: e.swID, Type: saipb.HostifType_HOSTIF_TYPE_NETDEV.Enum(),
+			ObjId: proto.Uint64(objID), Name: []byte(name), OperStatus: proto.Bool(true),
+		})
+		if err == nil {
+			return resp.Oid
+		}
+		if status.Code(err) != codes.FailedPrecondition {
+			e.t.Fatalf("CreateHostif(%s): %v", name, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatalf("CreateHostif(%s) timed out", name)
+	return 0
+}
+
+func (e *hostifE2EEnv) installDefaultIPv6Route() {
+	e.t.Helper()
+	nhIP := net.ParseIP("2001:db8:2::2").To16()
+	e.mustOK(saipb.NewNeighborClient(e.conn).CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         &saipb.NeighborEntry{SwitchId: e.swID, RifId: e.p2RIFID, IpAddress: nhIP},
+		DstMacAddress: net.HardwareAddr{0x02, 0x00, 0xbb, 0x00, 0x00, 0x02},
+	}))
+	nhID := e.mustOID(saipb.NewNextHopClient(e.conn).CreateNextHop(e.ctx, &saipb.CreateNextHopRequest{
+		Switch: e.swID, Type: saipb.NextHopType_NEXT_HOP_TYPE_IP.Enum(),
+		RouterInterfaceId: proto.Uint64(e.p2RIFID), Ip: nhIP,
+	}))
+	e.mustOK(saipb.NewRouteClient(e.conn).CreateRouteEntry(e.ctx, &saipb.CreateRouteEntryRequest{
+		Entry:        &saipb.RouteEntry{SwitchId: e.swID, VrId: e.vrID, Destination: &saipb.IpPrefix{Addr: net.IPv6zero.To16(), Mask: make([]byte, 16)}},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(nhID),
+	}))
+}
+
+func waitChan[T any](t *testing.T, ch <-chan T, want bool, name, target string) (T, bool) {
+	t.Helper()
+	timeout := 50 * time.Millisecond
+	if want {
+		timeout = 500 * time.Millisecond
+	}
+	select {
+	case v := <-ch:
+		if !want {
+			t.Fatalf("%s: unexpected packet on %s", name, target)
+		}
+		return v, true
+	case <-time.After(timeout):
+		if want {
+			t.Fatalf("%s: expected packet on %s, timed out", name, target)
+		}
+		var zero T
+		return zero, false
+	}
+}
+
+func (e *hostifE2EEnv) check(name string, pkt []byte, wantHostPort uint64, wantP2 bool) {
+	e.t.Helper()
+	e.must(e.srv.InjectPacket(
+		&fwdpb.ContextId{Id: e.srv.ID()},
+		&fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(e.p1ID)}},
+		fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET,
+		slices.Clone(pkt), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT,
+	), "InjectPacket")
+	if po, ok := waitChan(e.t, e.cpuCh, wantHostPort != 0, name, "CPU"); ok && po.GetPacket().GetHostPort() != wantHostPort {
+		e.t.Fatalf("%s: CPU HostPort = %d, want %d", name, po.GetPacket().GetHostPort(), wantHostPort)
+	}
+	waitChan(e.t, e.p2Port.txCh, wantP2, name, "p2")
+}
+
+func (e *hostifE2EEnv) buildIPv6(dstMAC net.HardwareAddr, srcIP, dstIP string, proto layers.IPProtocol, hop uint8, l4 ...gopacket.SerializableLayer) []byte {
+	e.t.Helper()
+	eth := &layers.Ethernet{SrcMAC: e.srcMAC, DstMAC: dstMAC, EthernetType: layers.EthernetTypeIPv6}
+	ip6 := &layers.IPv6{Version: 6, NextHeader: proto, HopLimit: hop, SrcIP: net.ParseIP(srcIP), DstIP: net.ParseIP(dstIP)}
+	if c, ok := l4[0].(interface {
+		SetNetworkLayerForChecksum(gopacket.NetworkLayer) error
+	}); ok {
+		e.must(c.SetNetworkLayerForChecksum(ip6), "SetNetworkLayerForChecksum")
+	}
+	buf := gopacket.NewSerializeBuffer()
+	ls := append([]gopacket.SerializableLayer{eth, ip6}, l4...)
+	e.must(gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ls...), "SerializeLayers")
+	return buf.Bytes()
+}
+
+func (e *hostifE2EEnv) buildND(dstMAC net.HardwareAddr, dstIP string, icmpType uint8, targetIP string) []byte {
+	icmp := &layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(icmpType, 0)}
+	var nd gopacket.SerializableLayer = &layers.ICMPv6NeighborSolicitation{TargetAddress: net.ParseIP(targetIP)}
+	if icmpType == icmpv6NeighborAdvertisement {
+		nd = &layers.ICMPv6NeighborAdvertisement{Flags: 0x60, TargetAddress: net.ParseIP(targetIP)}
+	}
+	return e.buildIPv6(dstMAC, "fe80::2", dstIP, layers.IPProtocolICMPv6, 255, icmp, nd)
+}
+
+func TestHostifTrapNDv6(t *testing.T) {
+	e := newHostifE2EEnv(t)
+
+	e.mustOK(e.hostifClient.CreateHostifTrap(e.ctx, &saipb.CreateHostifTrapRequest{
+		Switch: e.swID, TrapType: saipb.HostifTrapType_HOSTIF_TRAP_TYPE_IPV6_NEIGHBOR_DISCOVERY.Enum(),
+		PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+	}))
+
+	unicastNA := e.buildND(e.routerMAC, "fe80::1", icmpv6NeighborAdvertisement, "fe80::2")
+	unicastNS := e.buildND(e.routerMAC, "fe80::1", icmpv6NeighborSolicitation, "fe80::1")
+	multicastNS := e.buildND(net.HardwareAddr{0x33, 0x33, 0xff, 0x00, 0x00, 0x01}, "ff02::1:ff00:1", icmpv6NeighborSolicitation, "fe80::1")
+
+	// Non-default VR with no route -> punted to CPU and LPM6_MISS_COUNTER stays 0.
+	e.check("no-route unicast NA", unicastNA, e.p1HostifID, false)
+	stats, err := e.swClient.GetSwitchStats(e.ctx, &saipb.GetSwitchStatsRequest{
+		Oid: e.swID, CounterIds: []saipb.SwitchStat{saipb.SwitchStat_SWITCH_STAT_IN_CONFIGURED_DROP_REASONS_1_DROPPED_PKTS},
+	})
+	e.must(err, "GetSwitchStats")
+	if len(stats.GetValues()) != 1 || stats.GetValues()[0] != 0 {
+		t.Fatalf("LPM6_MISS_COUNTER = %v, want [0]", stats.GetValues())
+	}
+
+	// Install ::/0 -> next-hop in non-default VR.
+	e.installDefaultIPv6Route()
+
+	// Non-ND ICMPv6 Echo Request (type 128) forwards via ::/0 out p2; ND packets punt to CPU; non-ND multicast DHCPv6 is dropped.
+	echoReq := e.buildIPv6(e.routerMAC, "2001:db8:1::2", "2001:db8:99::1", layers.IPProtocolICMPv6, 64,
+		&layers.ICMPv6{TypeCode: layers.CreateICMPv6TypeCode(layers.ICMPv6TypeEchoRequest, 0)},
+		&layers.ICMPv6Echo{Identifier: 1, SeqNumber: 1}, gopacket.Payload([]byte("ping")))
+	e.check("non-ND ICMPv6 Echo Request ::/0 forward", echoReq, 0, true)
+	e.check("::/0 unicast NA", unicastNA, e.p1HostifID, false)
+	e.check("multicast NS", multicastNS, e.p1HostifID, false)
+
+	dhcpv6Pkt := e.buildIPv6(net.HardwareAddr{0x33, 0x33, 0x00, 0x01, 0x00, 0x02}, "fe80::2", "ff02::1:2", layers.IPProtocolUDP, 1,
+		&layers.UDP{SrcPort: dhcpv6ClientPort, DstPort: dhcpv6ServerPort}, gopacket.Payload([]byte("dhcpv6")))
+	e.check("non-ND multicast DHCPv6", dhcpv6Pkt, 0, false)
+
+	// Ingress ACL interaction: verify IngressActionTable still evaluates trapped ND packets.
+	aclHostifID := e.createNetdevHostif(e.p2ID, "eth2")
+	userTrapID := e.mustOID(e.hostifClient.CreateHostifUserDefinedTrap(e.ctx, &saipb.CreateHostifUserDefinedTrapRequest{
+		Switch: e.swID, Type: saipb.HostifUserDefinedTrapType_HOSTIF_USER_DEFINED_TRAP_TYPE_ACL.Enum(),
+	}))
+	e.mustOK(e.hostifClient.CreateHostifTableEntry(e.ctx, &saipb.CreateHostifTableEntryRequest{
+		Switch: e.swID, Type: saipb.HostifTableEntryType_HOSTIF_TABLE_ENTRY_TYPE_TRAP_ID.Enum(),
+		TrapId: proto.Uint64(userTrapID), HostIf: proto.Uint64(aclHostifID),
+	}))
+
+	acl := saipb.NewAclClient(e.conn)
+	aclGroupID := e.mustOID(acl.CreateAclTableGroup(e.ctx, &saipb.CreateAclTableGroupRequest{
+		Switch: e.swID, AclStage: saipb.AclStage_ACL_STAGE_INGRESS.Enum(), Type: saipb.AclTableGroupType_ACL_TABLE_GROUP_TYPE_PARALLEL.Enum(),
+	}))
+	aclTableID := e.mustOID(acl.CreateAclTable(e.ctx, &saipb.CreateAclTableRequest{
+		Switch: e.swID, AclStage: saipb.AclStage_ACL_STAGE_INGRESS.Enum(),
+	}))
+	e.mustOK(acl.CreateAclTableGroupMember(e.ctx, &saipb.CreateAclTableGroupMemberRequest{
+		Switch: e.swID, AclTableGroupId: proto.Uint64(aclGroupID), AclTableId: proto.Uint64(aclTableID),
+	}))
+	e.mustOK(e.swClient.SetSwitchAttribute(e.ctx, &saipb.SetSwitchAttributeRequest{Oid: e.swID, IngressAcl: proto.Uint64(aclGroupID)}))
+
+	e.mustOK(acl.CreateAclEntry(e.ctx, &saipb.CreateAclEntryRequest{
+		Switch: e.swID, TableId: proto.Uint64(aclTableID), Priority: proto.Uint32(10),
+		FieldIcmpv6Type:     &saipb.AclFieldData{Enable: true, Data: &saipb.AclFieldData_DataUint{DataUint: icmpv6NeighborAdvertisement}, Mask: &saipb.AclFieldData_MaskUint{MaskUint: 0xFF}},
+		ActionSetUserTrapId: &saipb.AclActionData{Enable: true, Parameter: &saipb.AclActionData_Oid{Oid: userTrapID}},
+	}))
+	e.mustOK(acl.CreateAclEntry(e.ctx, &saipb.CreateAclEntryRequest{
+		Switch: e.swID, TableId: proto.Uint64(aclTableID), Priority: proto.Uint32(10),
+		FieldIcmpv6Type:    &saipb.AclFieldData{Enable: true, Data: &saipb.AclFieldData_DataUint{DataUint: icmpv6NeighborSolicitation}, Mask: &saipb.AclFieldData_MaskUint{MaskUint: 0xFF}},
+		ActionPacketAction: &saipb.AclActionData{Enable: true, Parameter: &saipb.AclActionData_PacketAction{PacketAction: saipb.PacketAction_PACKET_ACTION_DENY}},
+	}))
+
+	e.check("Ingress ACL override NA", unicastNA, aclHostifID, false)
+	e.check("Ingress ACL DENY NS", unicastNS, 0, false)
 }
