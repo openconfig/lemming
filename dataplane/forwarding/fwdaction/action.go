@@ -107,9 +107,9 @@ func New(desc *fwdpb.ActionDesc, ctx *fwdcontext.Context) (Action, error) {
 	return nil, fmt.Errorf("fwdaction: new failed, no builder for action %s", desc)
 }
 
-// An ActionAttr contains atttributes of a given action.
+// An ActionAttr contains attributes of a given action.
 type ActionAttr struct {
-	onEvaluate bool // true if the action excutes only during evaluation
+	onEvaluate bool // true if the action executes only during evaluation
 	action     Action
 	hash       uint32 // A hash used to compare equality of actions
 }
@@ -204,8 +204,8 @@ func (actions Actions) IsEqual(arg Actions) bool {
 	return true
 }
 
-// maxActions is the maxumum numbers of actions to perform on a packet.
-const maxActions = 100
+// maxActions is the maximum number of actions to perform on a packet.
+const maxActions = 256
 
 // evaluatePacket processes a network packet with a series of actions to
 // determine the state of the packet. It returns the next state and count of
