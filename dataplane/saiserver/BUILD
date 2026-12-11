@@ -17,6 +17,7 @@ go_library(
         "switch.go",
         "tunnel.go",
         "udf.go",
+        "vlan.go",
     ],
     importpath = "github.com/openconfig/lemming/dataplane/saiserver",
     visibility = ["//visibility:public"],
