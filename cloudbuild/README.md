@@ -10,25 +10,14 @@ See [remote-builder](https://github.com/GoogleCloudPlatform/cloud-builders-commu
 
 ### Lemming
 
-To run release a new version of lemming run: `go run ./cmd/release lemming VERSION`
-
-The following steps are run:
-
-1. Trigger prerelease tests in Cloud Build: lemming integration tests (see lemming-test.sh).
-   1. Runs using the latest released version of the operator and builds lemming from HEAD.
-2. Create and push Git tag.
-3. Push and push lemming to GAR.
-
-### Weekly lemming release
-
-Cloud Scheduler runs the `lemming-weekly-release` trigger every Tuesday at
-17:00 UTC with `cloudbuild/lemming-weekly-release.yaml`. It runs the lemming
-integration tests (see lemming-test.sh), then builds and pushes
+Cloud Scheduler runs the `lemming-release` trigger every day at 07:00 UTC with
+`cloudbuild/lemming-release.yaml`. It runs the lemming integration tests (see
+`lemming-test.sh`), then builds and pushes
 `us-west1-docker.pkg.dev/openconfig-lemming/release/lemming:ga`.
 
 ### Image lifecycle tags
 
-After pushing `ga`, the weekly and versioned releases run
+After pushing `ga`, the release runs
 `cloudbuild/deprecate-old-lemming-images.sh`, which tags every other lemming
 image with `deprecated-public-image-<digest>`. To preview what it would tag,
 run `PROJECT_ID=openconfig-lemming DRY_RUN=true cloudbuild/deprecate-old-lemming-images.sh`.
