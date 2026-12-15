@@ -526,6 +526,16 @@ func TestCreateHostifTrap(t *testing.T) {
 			Oid: 1,
 		},
 	}, {
+		desc: "neighbor miss trap",
+		req: &saipb.CreateHostifTrapRequest{
+			Switch:       1,
+			TrapType:     saipb.HostifTrapType_HOSTIF_TRAP_TYPE_NEIGHBOR_MISS.Enum(),
+			PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+		},
+		want: &saipb.CreateHostifTrapResponse{
+			Oid: 1,
+		},
+	}, {
 		desc: "arp trap",
 		req: &saipb.CreateHostifTrapRequest{
 			Switch:       1,
