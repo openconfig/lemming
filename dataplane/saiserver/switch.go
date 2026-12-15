@@ -179,6 +179,8 @@ const (
 	IngressVRFTable       = "ingress-vrf"
 	FIBV4Table            = "fib-v4"
 	FIBV6Table            = "fib-v6"
+	HostV4Table           = "host-v4"
+	HostV6Table           = "host-v6"
 	SRCMACTable           = "port-mac"
 	FIBSelectorTable      = "fib-selector"
 	NeighborTable         = "neighbor"
@@ -527,6 +529,54 @@ func (sw *saiSwitch) CreateSwitch(ctx context.Context, req *saipb.CreateSwitchRe
 		},
 	}
 	if _, err := sw.dataplane.TableCreate(ctx, v6FIB); err != nil {
+		return nil, err
+	}
+	hostV4 := &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: HostV4Table}},
+			Actions:   []*fwdpb.ActionDesc{fwdconfig.Action(fwdconfig.LookupAction(FIBV4Table)).Build()},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF,
+						},
+					}, {
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST,
+						},
+					}},
+				},
+			},
+		},
+	}
+	if _, err := sw.dataplane.TableCreate(ctx, hostV4); err != nil {
+		return nil, err
+	}
+	hostV6 := &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: HostV6Table}},
+			Actions:   []*fwdpb.ActionDesc{fwdconfig.Action(fwdconfig.LookupAction(FIBV6Table)).Build()},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF,
+						},
+					}, {
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST,
+						},
+					}},
+				},
+			},
+		},
+	}
+	if _, err := sw.dataplane.TableCreate(ctx, hostV6); err != nil {
 		return nil, err
 	}
 	portMAC := &fwdpb.TableCreateRequest{
@@ -1712,7 +1762,7 @@ func (sw *saiSwitch) createFIBSelector(ctx context.Context) error {
 		ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
 		Action: &fwdpb.ActionDesc_Lookup{
 			Lookup: &fwdpb.LookupActionDesc{
-				TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: FIBV4Table}},
+				TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: HostV4Table}},
 			},
 		},
 	}}
@@ -1720,7 +1770,7 @@ func (sw *saiSwitch) createFIBSelector(ctx context.Context) error {
 		ActionType: fwdpb.ActionType_ACTION_TYPE_LOOKUP,
 		Action: &fwdpb.ActionDesc_Lookup{
 			Lookup: &fwdpb.LookupActionDesc{
-				TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: FIBV6Table}},
+				TableId: &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: HostV6Table}},
 			},
 		},
 	}}
