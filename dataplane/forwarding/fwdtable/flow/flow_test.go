@@ -442,7 +442,7 @@ func TestFlowMapMatch(t *testing.T) {
 }
 
 // A testKey describes a key formed by a single packet field. The testKey
-// descibes the field's id  and bytes. The field contains size number of
+// describes the field's id  and bytes. The field contains size number of
 // bytes with value encoded at index 0.
 type testKey struct {
 	id    fwdpb.PacketFieldNum // id identifies the field in the key
@@ -470,7 +470,7 @@ func (k *testKey) mask() []byte {
 }
 
 // A testQualifier describes a qualifier formed by a single packet field. The
-// testKey descibes the field's id, set-id and packet bytes. The packet bytes
+// testKey describes the field's id, set-id and packet bytes. The packet bytes
 // are a slice of bytes contains size number of bytes with value encoded at
 // index 0. The packet field bytes must be a member of the forwarding set
 // referenced by the qualifier.

@@ -65,7 +65,7 @@ const (
 	nextIP4           = 0x0800       // IP4 payload.
 	nextIP6           = 0x86DD       // IP6 payload.
 	nextMPLSUnicast   = 0x8847       // MPLS Unicast
-	nextMPLSMulticast = 0x8848       // MPLS Mutlicast // TODO: Add support for this.
+	nextMPLSMulticast = 0x8848       // MPLS Multicast // TODO: Add support for this.
 	nextReserved      = 0xFFFF       // Opaque data.
 	Reserved          = nextReserved // Opaque data.
 )

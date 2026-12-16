@@ -51,7 +51,7 @@ func init() {
 
 // Packet is a network packet that can be queried and manipulated.
 //
-// Packet repesents a network packet that has been parsed and verfied.
+// Packet represents a network packet that has been parsed and verified.
 // It supports queries on various fields. Additionally it can change the
 // network packet by adding and removing headers or setting packet fields.
 type Packet interface {
@@ -183,12 +183,12 @@ func AppendPad(dst []byte, id FieldID, field []byte) []byte {
 	curr := len(field)
 	maxSize := MaxSize(id)
 	if curr > maxSize {
-		log.Errorf("fwdpacket: Pad for field %v failed, length %v is greater than maximum size %v.", id, curr, maxSize)
+		log.Errorf("fwdpacket: AppendPad for field %v failed, length %v is greater than maximum size %v.", id, curr, maxSize)
 		return append(dst, field...)
 	}
 	if pad := maxSize - curr; pad > 0 {
 		n := len(dst)
-		dst = slices.Grow(dst, pad)
+		dst = slices.Grow(dst, maxSize)
 		dst = dst[:n+pad]
 		clear(dst[n:])
 	}

@@ -153,4 +153,12 @@ func TestAppendPad(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nil_dst_short_field", func(t *testing.T) {
+		got := AppendPad(nil, id4, []byte{0x01, 0x02})
+		want := []byte{0x00, 0x00, 0x01, 0x02}
+		if !slices.Equal(got, want) {
+			t.Errorf("AppendPad(nil, %v, 0102) = %x, want %x", id4, got, want)
+		}
+	})
 }

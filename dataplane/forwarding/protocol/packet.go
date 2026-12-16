@@ -75,7 +75,7 @@ var (
 // A packet is created by parsing a frame to create a chain of headers.
 type Packet struct {
 	headers      []*Desc              // Innermost descriptor for each header group in the packet
-	headerCounts []uint8              // Number of descriptors in each header group
+	headerCounts []int                // Number of descriptors in each header group
 	debug        bool                 // true if the packet is being debugged
 	desc         string               // describes the packet in human readable form
 	attributes   fwdattribute.Set     // set of attributes associated with the packet
@@ -344,7 +344,7 @@ func (p *Packet) LogMsgs() []string {
 func NewPacket(start fwdpb.PacketHeaderId, frame *frame.Frame) (*Packet, error) {
 	p := &Packet{
 		headers:      make([]*Desc, len(Sequence)),
-		headerCounts: make([]uint8, len(Sequence)),
+		headerCounts: make([]int, len(Sequence)),
 		desc:         "none",
 		attributes:   fwdattribute.NewSet(),
 		start:        start,

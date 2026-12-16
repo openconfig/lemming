@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package tableutil contains utilites used to implement tables in Lucius like
+// Package tableutil contains utilities used to implement tables in Lucius like
 // prefix, flow and exact match.
 package tableutil
 

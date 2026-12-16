@@ -277,6 +277,38 @@ func TestVXLANFieldCountsAcrossEncapAndDecap(t *testing.T) {
 	}
 }
 
+func TestHeaderCountsAbove255(t *testing.T) {
+	p, err := protocol.NewPacket(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, frame.NewFrame(buildTestUDPFrame(64)))
+	if err != nil {
+		t.Fatalf("protocol.NewPacket() failed: %v", err)
+	}
+	// The UDP frame already has 1 PAYLOAD descriptor (OPAQUE); adding 255 VXLAN
+	// descriptors reaches 256 total in PAYLOAD (which would wrap a uint8 count to 0).
+	for i := 0; i < 255; i++ {
+		if err := p.Encap(fwdpb.PacketHeaderId_PACKET_HEADER_ID_VXLAN); err != nil {
+			t.Fatalf("p.Encap(VXLAN) iteration %d failed: %v", i, err)
+		}
+	}
+	wantVNI := []byte{0x00, 0xab, 0xcd}
+	vniID := fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VXLAN_VNI, 0)
+	if err := p.Update(vniID, fwdpacket.OpSet, wantVNI); err != nil {
+		t.Fatalf("p.Update(VXLAN_VNI, 0) failed: %v", err)
+	}
+	gotVNI, err := p.Field(vniID)
+	if err != nil {
+		t.Fatalf("p.Field(VXLAN_VNI, 0) failed at 256 payload descriptors: %v", err)
+	}
+	if diff := cmp.Diff(wantVNI, gotVNI); diff != "" {
+		t.Errorf("p.Field(VXLAN_VNI, 0) diff (-want +got):\n%s", diff)
+	}
+	if err := p.Decap(fwdpb.PacketHeaderId_PACKET_HEADER_ID_VXLAN); err != nil {
+		t.Fatalf("p.Decap(VXLAN) failed: %v", err)
+	}
+	if _, err := p.Field(vniID); err != nil {
+		t.Fatalf("p.Field(VXLAN_VNI, 0) failed after decap to 255 payload descriptors: %v", err)
+	}
+}
+
 func BenchmarkPacketField(b *testing.B) {
 	pkt, err := protocol.NewPacket(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET, frame.NewFrame(buildTestUDPFrame(512)))
 	if err != nil {
