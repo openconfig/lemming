@@ -18,6 +18,7 @@ package fwdpacket
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -169,12 +170,29 @@ func MaxSize(id FieldID) int {
 // Pad pads the field to the maximum size.
 func Pad(id FieldID, field []byte) []byte {
 	curr := len(field)
-	max := MaxSize(id)
-	if curr > max {
-		log.Errorf("fwdpacket: Pad for field %v failed, length %v is greater than maximum size %v.", id, curr, max)
+	maxSize := MaxSize(id)
+	if curr > maxSize {
+		log.Errorf("fwdpacket: Pad for field %v failed, length %v is greater than maximum size %v.", id, curr, maxSize)
 		return field
 	}
-	return frame.Resize(field, max)
+	return frame.Resize(field, maxSize)
+}
+
+// AppendPad appends field left-padded with zeros to MaxSize(id) onto dst.
+func AppendPad(dst []byte, id FieldID, field []byte) []byte {
+	curr := len(field)
+	maxSize := MaxSize(id)
+	if curr > maxSize {
+		log.Errorf("fwdpacket: Pad for field %v failed, length %v is greater than maximum size %v.", id, curr, maxSize)
+		return append(dst, field...)
+	}
+	if pad := maxSize - curr; pad > 0 {
+		n := len(dst)
+		dst = slices.Grow(dst, pad)
+		dst = dst[:n+pad]
+		clear(dst[n:])
+	}
+	return append(dst, field...)
 }
 
 // Truncate truncates a padded field to the specified size.

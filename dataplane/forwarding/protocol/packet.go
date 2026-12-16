@@ -17,6 +17,7 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/go-logr/logr"
@@ -65,16 +66,22 @@ import (
 // header as clean. This is essential to avoid recomputing TCP/UDP checksums
 // on each hop.
 
+var (
+	errHeaderNotFound = errors.New("protocol: Field failed, header does not exist")
+	errFieldNotFound  = errors.New("protocol: Field failed, field does not exist")
+)
+
 // A Packet is a network packet that can be queried and manipulated.
 // A packet is created by parsing a frame to create a chain of headers.
 type Packet struct {
-	headers    []*Desc              // Descriptors for each header in the packet
-	debug      bool                 // true if the packet is being debugged
-	desc       string               // describes the packet in human readable form
-	attributes fwdattribute.Set     // set of attributes associated with the packet
-	start      fwdpb.PacketHeaderId // Start header of the packet
-	logger     logr.Logger
-	logSink    *packetLogger
+	headers      []*Desc              // Innermost descriptor for each header group in the packet
+	headerCounts []uint8              // Number of descriptors in each header group
+	debug        bool                 // true if the packet is being debugged
+	desc         string               // describes the packet in human readable form
+	attributes   fwdattribute.Set     // set of attributes associated with the packet
+	start        fwdpb.PacketHeaderId // Start header of the packet
+	logger       logr.Logger
+	logSink      *packetLogger
 }
 
 // fieldDesc returns the Desc of the packet and the corresponding field id that
@@ -84,11 +91,10 @@ type Packet struct {
 // panic if a field unknown to the parser is specified.
 //
 // In case UDF, it searches for the field in the packet starting from the
-// specifiedi desc. It then returns the desc and the corresponding field id. It may panic if
+// specified desc. It then returns the desc and the corresponding field id. It may panic if
 // a header unknown to the parser is specified.
 func (p *Packet) fieldDesc(id fwdpacket.FieldID) (*Desc, fwdpacket.FieldID) {
-	switch id.IsUDF {
-	case true:
+	if id.IsUDF {
 		// In case of UDF, we need to search successive headers that
 		// may contain the specified field and return an updated field
 		// id.
@@ -110,56 +116,66 @@ func (p *Packet) fieldDesc(id fwdpacket.FieldID) (*Desc, fwdpacket.FieldID) {
 			}
 		}
 		return nil, id
+	}
 
-	case false:
-		// For well-known fields, search the descriptor chain to locate the header containing the field.
-		// In encapsulated packets (e.g. VXLAN, GRE), multiple headers may share the same group or
-		// subsequent inner headers may overwrite p.headers[attr.Group]. We walk the linked list of
-		// descriptors from outermost to innermost, tracking instance occurrences to return the exact
-		// header matching id.Instance, while remaining fully backward-compatible with single-header lookups.
-		if attr, ok := FieldAttr[id.Num]; ok {
-			startDesc := p.headers[Sequence[0]]
-			if startDesc == nil {
-				for _, seq := range Sequence {
-					if groupDesc := p.headers[seq]; groupDesc != nil {
-						for groupDesc.prev != nil {
-							groupDesc = groupDesc.prev
-						}
-						startDesc = groupDesc
-						break
-					}
-				}
-			}
-			// If a specific instance is requested, walk descriptors from outermost to innermost
-			// and match the nth header that contains the field.
-			if id.Instance != fwdpacket.LastField {
-				var count uint8
-				for desc := startDesc; desc != nil; desc = desc.next {
-					if _, err := desc.handler.Field(fwdpacket.NewFieldIDFromNum(id.Num, 0)); err == nil {
-						if count == id.Instance {
-							return desc, fwdpacket.NewFieldIDFromNum(id.Num, 0)
-						}
-						count++
-					}
-				}
-			}
-			// Fallback: check p.headers[attr.Group] directly for standard/non-encapsulated packets
-			// or LastField lookups.
-			if desc := p.headers[attr.Group]; desc != nil {
-				if _, err := desc.handler.Field(id); err == nil {
-					return desc, id
-				}
-			}
-			for desc := startDesc; desc != nil; desc = desc.next {
-				if _, err := desc.handler.Field(id); err == nil {
-					return desc, id
-				}
-			}
-			return p.headers[attr.Group], id
-		}
+	attr, ok := FieldAttr[id.Num]
+	if !ok {
 		panic(fmt.Sprintf("protocol: fieldDesc failed, field %+v contains unknown field number", id))
 	}
-	return nil, id
+	switch p.headerCounts[attr.Group] {
+	case 0:
+		return nil, id
+	case 1:
+		return p.headers[attr.Group], id
+	default:
+		desc, resolvedID, _, _ := p.multiHeaderField(id, attr.Group)
+		return desc, resolvedID
+	}
+}
+
+func (p *Packet) multiHeaderField(id fwdpacket.FieldID, group fwdpb.PacketHeaderGroup) (*Desc, fwdpacket.FieldID, []byte, error) {
+	// If a specific instance is requested, walk descriptors in the target group from
+	// outermost to innermost and match the nth header that contains the field.
+	if id.Instance != fwdpacket.LastField {
+		var count uint8
+		zeroID := fwdpacket.NewFieldIDFromNum(id.Num, 0)
+		for desc := p.FirstDesc(); desc != nil; desc = desc.next {
+			if desc.group != group {
+				continue
+			}
+			if val, err := desc.handler.Field(zeroID); err == nil {
+				if count == id.Instance {
+					return desc, zeroID, val, nil
+				}
+				count++
+			}
+		}
+	}
+
+	// Fallback: check p.headers[group] directly (handles LastField and intra-handler
+	// instances such as stacked VLANs or IP-in-IP), then any remaining descriptors
+	// in the same group (for heterogeneous PAYLOAD groups such as VXLAN).
+	var lastErr error
+	inner := p.headers[group]
+	if inner != nil {
+		val, err := inner.handler.Field(id)
+		if err == nil {
+			return inner, id, val, nil
+		}
+		lastErr = err
+	}
+	for desc := p.FirstDesc(); desc != nil; desc = desc.next {
+		if desc.group != group || desc == inner {
+			continue
+		}
+		if val, err := desc.handler.Field(id); err == nil {
+			return desc, id, val, nil
+		}
+	}
+	if lastErr == nil {
+		lastErr = errFieldNotFound
+	}
+	return inner, id, nil, lastErr
 }
 
 // rebuildHeaders rebuilds the headers preceding the specified header.
@@ -206,15 +222,31 @@ func (p *Packet) Frame() []byte {
 
 // Field returns the bytes associated with a field ID.
 func (p *Packet) Field(id fwdpacket.FieldID) ([]byte, error) {
-	header, id := p.fieldDesc(id)
-	if header == nil {
-		return nil, fmt.Errorf("Field %v failed for packet %v, Header does not exist", id, p)
+	if id.IsUDF {
+		header, resolvedID := p.fieldDesc(id)
+		if header == nil {
+			return nil, fmt.Errorf("Field %v failed, header does not exist", id)
+		}
+		field, err := header.handler.Field(resolvedID)
+		if err != nil {
+			return nil, fmt.Errorf("Field %v failed, %v", id, err)
+		}
+		return field, nil
 	}
-	field, err := header.handler.Field(id)
-	if err != nil {
-		return nil, fmt.Errorf("Field %v failed for packet %v, err %v", id, p, err)
+
+	attr, ok := FieldAttr[id.Num]
+	if !ok {
+		panic(fmt.Sprintf("protocol: fieldDesc failed, field %+v contains unknown field number", id))
 	}
-	return field, nil
+	switch p.headerCounts[attr.Group] {
+	case 0:
+		return nil, errHeaderNotFound
+	case 1:
+		return p.headers[attr.Group].handler.Field(id)
+	default:
+		_, _, field, err := p.multiHeaderField(id, attr.Group)
+		return field, err
+	}
 }
 
 // Update updates a field in the packet.
@@ -311,10 +343,11 @@ func (p *Packet) LogMsgs() []string {
 // NewPacket parses a frame into a Packet and returns it.
 func NewPacket(start fwdpb.PacketHeaderId, frame *frame.Frame) (*Packet, error) {
 	p := &Packet{
-		headers:    make([]*Desc, len(Sequence)),
-		desc:       "none",
-		attributes: fwdattribute.NewSet(),
-		start:      start,
+		headers:      make([]*Desc, len(Sequence)),
+		headerCounts: make([]uint8, len(Sequence)),
+		desc:         "none",
+		attributes:   fwdattribute.NewSet(),
+		start:        start,
 	}
 
 	sync := &packetLogger{
@@ -361,6 +394,7 @@ func NewPacket(start fwdpb.PacketHeaderId, frame *frame.Frame) (*Packet, error) 
 		// Add the desc and update the chain of Headers.
 		header.handler = handler
 		p.headers[attr.Group] = header
+		p.headerCounts[attr.Group]++
 		if prev != nil {
 			prev.next = header
 		}
@@ -440,6 +474,9 @@ func (p *Packet) Decap(id fwdpb.PacketHeaderId) error {
 		if header.prev != nil {
 			header.prev.next = header.next
 		}
+		if p.headerCounts[attr.Group] > 0 {
+			p.headerCounts[attr.Group]--
+		}
 		if p.headers[attr.Group] == header {
 			p.headers[attr.Group] = p.innermost(attr.Group)
 		}
@@ -505,6 +542,7 @@ func (p *Packet) Encap(id fwdpb.PacketHeaderId) error {
 	if p.headers[attr.Group] == nil {
 		p.headers[attr.Group] = header
 	}
+	p.headerCounts[attr.Group]++
 	header.MarkDirty(true)
 	p.rebuildHeaders(header)
 	return nil

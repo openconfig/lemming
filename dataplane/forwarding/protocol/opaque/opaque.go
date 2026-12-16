@@ -46,12 +46,15 @@ func (Opaque) ID(int) fwdpb.PacketHeaderId {
 	return fwdpb.PacketHeaderId_PACKET_HEADER_ID_OPAQUE
 }
 
+var errWellKnownField = errors.New("opaque: Field failed, field does not exist")
+
 // Field returns a slice of bytes as identified by id.
 func (op *Opaque) Field(id fwdpacket.FieldID) ([]byte, error) {
-	if id.IsUDF {
-		if field := protocol.UDF(op.header, id); field != nil {
-			return field.Copy(), nil
-		}
+	if !id.IsUDF {
+		return nil, errWellKnownField
+	}
+	if field := protocol.UDF(op.header, id); field != nil {
+		return field.Copy(), nil
 	}
 	return nil, fmt.Errorf("opaque: Field failed, field %v does not exist", id)
 }

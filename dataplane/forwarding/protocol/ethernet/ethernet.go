@@ -17,6 +17,7 @@ package ethernet
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdpacket"
@@ -140,11 +141,13 @@ func (eth *Ethernet) field(id fwdpacket.FieldID) frame.Field {
 	}
 }
 
+var errFieldNotFound = errors.New("ethernet: Field failed, field does not exist")
+
 // Field copies the specified bytes from the ethernet header.
 func (eth *Ethernet) Field(id fwdpacket.FieldID) ([]byte, error) {
 	field := eth.field(id)
 	if field == nil {
-		return nil, fmt.Errorf("ethernet: Field failed, field %v does not exist", id)
+		return nil, errFieldNotFound
 	}
 
 	if id.IsUDF {

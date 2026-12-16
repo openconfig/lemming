@@ -216,21 +216,26 @@ func (l *FieldList) MakeEntryQualifier(fd *Desc) (*EntryQualifier, error) {
 
 // MakePacketKey makes a PacketKey for the specified packet.
 func (l *FieldList) MakePacketKey(packet fwdpacket.Packet) PacketKey {
-	var k PacketKey
+	if len(l.fields) == 0 {
+		return nil
+	}
+	k := make(PacketKey, 0, l.size)
 	for _, id := range l.fields {
 		field, err := packet.Field(id)
 		if err != nil {
-			field = []byte{}
+			field = nil
 		}
-		field = fwdpacket.Pad(id, field)
-		k = append(k, field...)
+		k = fwdpacket.AppendPad(k, id, field)
 	}
 	return k
 }
 
 // MakePacketQualifier makes a PacketQualifier for the specified packet.
 func (l *FieldList) MakePacketQualifier(packet fwdpacket.Packet) PacketQualifier {
-	q := make(PacketQualifier)
+	if len(l.fields) == 0 {
+		return nil
+	}
+	q := make(PacketQualifier, len(l.fields))
 	for _, id := range l.fields {
 		if field, err := packet.Field(id); err == nil {
 			q[id] = fwdpacket.Pad(id, field)
