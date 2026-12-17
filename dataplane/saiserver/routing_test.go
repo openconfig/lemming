@@ -15,13 +15,17 @@
 package saiserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/openconfig/gnmi/errdiff"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1036,7 +1040,7 @@ func TestCreateRouteEntry(t *testing.T) {
 							Field:    &fwdpb.PacketFieldId{Field: &fwdpb.PacketField{}},
 							Type:     fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE,
 							Value:    []byte{1},
-							BitCount: 1,
+							BitCount: 2,
 						},
 					},
 				}, {
@@ -2178,5 +2182,928 @@ func TestSetVirtualRouterAttributeDefaultAndAttrless(t *testing.T) {
 	}); errdiff.Check(err, "NotFound") != "" {
 		t.Fatalf("SetVirtualRouterAttribute(removed attrless VR2) got %v, want NotFound", err)
 	}
+}
+
+func TestRouteGleanAndTrapActions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("direct-RIF glean actions and explicit TRAP", func(t *testing.T) {
+		tests := []struct {
+			desc         string
+			rifMiss      *saipb.PacketAction
+			req          *saipb.CreateRouteEntryRequest
+			wantTable    string
+			wantActions  []*fwdpb.ActionDesc
+		}{{
+			desc: "IPv4 direct-RIF default (unset) neighbor miss -> TRAP",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)},
+		}, {
+			desc: "IPv6 direct-RIF default (unset) neighbor miss -> TRAP",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: net.ParseIP("2001:db8:2::").To16(),
+						Mask: net.CIDRMask(64, 128),
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable:   FIBV6Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)},
+		}, {
+			desc:    "direct-RIF neighbor miss DROP",
+			rifMiss: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_DROP)},
+		}, {
+			desc:    "direct-RIF neighbor miss DENY",
+			rifMiss: saipb.PacketAction_PACKET_ACTION_DENY.Enum(),
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_DENY)},
+		}, {
+			desc:    "direct-RIF neighbor miss FORWARD",
+			rifMiss: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable: FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{
+				computePacketAction(saipb.PacketAction_PACKET_ACTION_FORWARD),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST)).Build(),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(20)).Build(),
+			},
+		}, {
+			desc: "explicit TRAP on 0.0.0.0/0 does not attach LPM4_MISS_COUNTER",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     0,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{0, 0, 0, 0},
+						Mask: []byte{0, 0, 0, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)},
+		}, {
+			desc: "explicit TRAP on ::/0 does not attach LPM6_MISS_COUNTER",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     0,
+					Destination: &saipb.IpPrefix{
+						Addr: net.IPv6zero.To16(),
+						Mask: make([]byte, 16),
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+			},
+			wantTable:   FIBV6Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)},
+		}, {
+			desc: "route PACKET_ACTION_TRANSIT clears copy bit (BitCount=2)",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_TRANSIT.Enum(),
+				NextHopId:    proto.Uint64(30),
+			},
+			wantTable: FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{
+				computePacketAction(saipb.PacketAction_PACKET_ACTION_TRANSIT),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_ID).WithUint64Value(30)).Build(),
+				fwdconfig.Action(fwdconfig.LookupAction(NHTable)).Build(),
+			},
+		}, {
+			desc: "route PACKET_ACTION_COPY maps to TRAP",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_COPY.Enum(),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)},
+		}, {
+			desc: "route PACKET_ACTION_COPY_CANCEL maps to DENY",
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_COPY_CANCEL.Enum(),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_DENY)},
+		}, {
+			desc:    "direct-RIF neighbor miss COPY_CANCEL maps to DENY",
+			rifMiss: saipb.PacketAction_PACKET_ACTION_COPY_CANCEL.Enum(),
+			req: &saipb.CreateRouteEntryRequest{
+				Entry: &saipb.RouteEntry{
+					SwitchId: 1,
+					VrId:     7,
+					Destination: &saipb.IpPrefix{
+						Addr: []byte{192, 0, 2, 0},
+						Mask: []byte{255, 255, 255, 0},
+					},
+				},
+				PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+				NextHopId:    proto.Uint64(20),
+			},
+			wantTable:   FIBV4Table,
+			wantActions: []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_DENY)},
+		}}
+
+		for _, tt := range tests {
+			t.Run(tt.desc, func(t *testing.T) {
+				dplane := &fakeSwitchDataplane{}
+				c, mgr, stopFn := newTestRoute(t, dplane)
+				defer stopFn()
+
+				mgr.SetType("20", saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+				mgr.SetType("30", saipb.ObjectType_OBJECT_TYPE_NEXT_HOP)
+				if tt.rifMiss != nil {
+					mgr.StoreAttributes(20, &saipb.RouterInterfaceAttribute{
+						NeighborMissPacketAction: tt.rifMiss,
+					})
+				}
+
+				if _, err := c.CreateRouteEntry(ctx, tt.req); err != nil {
+					t.Fatalf("CreateRouteEntry() unexpected err: %v", err)
+				}
+				if len(dplane.gotEntryAddReqs) != 1 {
+					t.Fatalf("got %d TableEntryAdd requests, want 1", len(dplane.gotEntryAddReqs))
+				}
+				got := dplane.gotEntryAddReqs[0]
+				if got.GetTableId().GetObjectId().GetId() != tt.wantTable {
+					t.Fatalf("table = %s, want %s", got.GetTableId().GetObjectId().GetId(), tt.wantTable)
+				}
+				if d := cmp.Diff(got.GetEntries()[0].GetActions(), tt.wantActions, protocmp.Transform()); d != "" {
+					t.Errorf("actions diff (-got,+want):\n%s", d)
+				}
+			})
+		}
+	})
+
+	t.Run("SetRouteEntryAttribute switching to RIF glean TRAP and explicit TRAP", func(t *testing.T) {
+		dplane := &fakeSwitchDataplane{}
+		c, mgr, stopFn := newTestRoute(t, dplane)
+		defer stopFn()
+
+		mgr.SetType("20", saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+		entry := &saipb.RouteEntry{
+			SwitchId: 1,
+			VrId:     3,
+			Destination: &saipb.IpPrefix{
+				Addr: []byte{198, 51, 100, 0},
+				Mask: []byte{255, 255, 255, 0},
+			},
+		}
+		if _, err := c.CreateRouteEntry(ctx, &saipb.CreateRouteEntryRequest{
+			Entry:        entry,
+			PacketAction: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+		}); err != nil {
+			t.Fatalf("CreateRouteEntry() failed: %v", err)
+		}
+
+		// Switch to RIF (glean TRAP): set NextHopId first, then PacketAction=FORWARD.
+		if _, err := c.SetRouteEntryAttribute(ctx, &saipb.SetRouteEntryAttributeRequest{
+			Entry:     entry,
+			NextHopId: proto.Uint64(20),
+		}); err != nil {
+			t.Fatalf("SetRouteEntryAttribute(NextHopId=rif) failed: %v", err)
+		}
+		if _, err := c.SetRouteEntryAttribute(ctx, &saipb.SetRouteEntryAttributeRequest{
+			Entry:        entry,
+			PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		}); err != nil {
+			t.Fatalf("SetRouteEntryAttribute(FORWARD) failed: %v", err)
+		}
+		last := dplane.gotEntryAddReqs[len(dplane.gotEntryAddReqs)-1]
+		wantTrap := []*fwdpb.ActionDesc{computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)}
+		if d := cmp.Diff(last.GetEntries()[0].GetActions(), wantTrap, protocmp.Transform()); d != "" {
+			t.Errorf("SetRouteEntryAttribute(RIF) actions diff (-got,+want):\n%s", d)
+		}
+
+		// Switch to explicit TRAP.
+		if _, err := c.SetRouteEntryAttribute(ctx, &saipb.SetRouteEntryAttributeRequest{
+			Entry:        entry,
+			PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+		}); err != nil {
+			t.Fatalf("SetRouteEntryAttribute(TRAP) failed: %v", err)
+		}
+		last = dplane.gotEntryAddReqs[len(dplane.gotEntryAddReqs)-1]
+		if d := cmp.Diff(last.GetEntries()[0].GetActions(), wantTrap, protocmp.Transform()); d != "" {
+			t.Errorf("SetRouteEntryAttribute(TRAP) actions diff (-got,+want):\n%s", d)
+		}
+	})
+}
+
+func TestNeighborHostRouteManagement(t *testing.T) {
+	ctx := context.Background()
+	dplane := &fakeSwitchDataplane{}
+	c, mgr, stopFn := newTestNeighbor(t, dplane)
+	defer stopFn()
+
+	const (
+		rif1 = uint64(10)
+		rif2 = uint64(20)
+		vrID = uint64(5)
+	)
+	mgr.SetType(fmt.Sprint(rif1), saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+	mgr.StoreAttributes(rif1, &saipb.RouterInterfaceAttribute{VirtualRouterId: proto.Uint64(vrID)})
+	mgr.SetType(fmt.Sprint(rif2), saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+	mgr.StoreAttributes(rif2, &saipb.RouterInterfaceAttribute{VirtualRouterId: proto.Uint64(vrID)})
+
+	mac1 := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x11}
+	mac2 := []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x22}
+
+	checkHostAdd := func(req *fwdpb.TableEntryAddRequest, wantTable string, wantVR uint64, wantIP []byte, wantActions []*fwdpb.ActionDesc) {
+		t.Helper()
+		if req.GetTableId().GetObjectId().GetId() != wantTable {
+			t.Fatalf("host add table = %s, want %s", req.GetTableId().GetObjectId().GetId(), wantTable)
+		}
+		wantEntry := fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(wantVR),
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(wantIP),
+		)).Build()
+		if d := cmp.Diff(req.GetEntries()[0].GetEntryDesc(), wantEntry, protocmp.Transform()); d != "" {
+			t.Errorf("host add entry diff (-got,+want):\n%s", d)
+		}
+		if d := cmp.Diff(req.GetEntries()[0].GetActions(), wantActions, protocmp.Transform()); d != "" {
+			t.Errorf("host add actions diff (-got,+want):\n%s", d)
+		}
+	}
+
+	// 1. IPv4 neighbor installs NeighborTable + HostV4Table.
+	v4IP := []byte{192, 0, 2, 10}
+	v4Entry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: v4IP}
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         v4Entry,
+		DstMacAddress: mac1,
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(v4) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs) != 2 {
+		t.Fatalf("v4 add count = %d, want 2", len(dplane.gotEntryAddReqs))
+	}
+	if got := dplane.gotEntryAddReqs[0].GetTableId().GetObjectId().GetId(); got != NeighborTable {
+		t.Fatalf("first add table = %s, want %s", got, NeighborTable)
+	}
+	checkHostAdd(dplane.gotEntryAddReqs[1], HostV4Table, vrID, v4IP, []*fwdpb.ActionDesc{
+		computePacketAction(saipb.PacketAction_PACKET_ACTION_FORWARD),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rif1)).Build(),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue(v4IP)).Build(),
+	})
+
+	// 2. IPv6 global neighbor installs NeighborTable + HostV6Table.
+	v6IP := net.ParseIP("2001:db8::10").To16()
+	v6Entry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: v6IP}
+	addsBefore := len(dplane.gotEntryAddReqs)
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         v6Entry,
+		DstMacAddress: mac1,
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(v6) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 2 {
+		t.Fatalf("v6 add count = %d, want 2", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+	checkHostAdd(dplane.gotEntryAddReqs[addsBefore+1], HostV6Table, vrID, v6IP, []*fwdpb.ActionDesc{
+		computePacketAction(saipb.PacketAction_PACKET_ACTION_FORWARD),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rif1)).Build(),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue(v6IP)).Build(),
+	})
+
+	// 3. IPv6 link-local neighbor (fe80::2) installs NeighborTable ONLY.
+	llV6IP := net.ParseIP("fe80::2").To16()
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: llV6IP},
+		DstMacAddress: mac1,
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(fe80::2) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 1 {
+		t.Fatalf("fe80::2 add count = %d, want 1 (NeighborTable only)", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+
+	// 4. IPv4 link-local neighbor (169.254.1.2) with NoHostRoute=false DOES install HostV4Table.
+	llV4IP := []byte{169, 254, 1, 2}
+	llV4Entry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: llV4IP}
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         llV4Entry,
+		DstMacAddress: mac1,
+		NoHostRoute:   proto.Bool(false),
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(169.254.1.2) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 2 {
+		t.Fatalf("169.254.1.2 add count = %d, want 2", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+	checkHostAdd(dplane.gotEntryAddReqs[addsBefore+1], HostV4Table, vrID, llV4IP, []*fwdpb.ActionDesc{
+		computePacketAction(saipb.PacketAction_PACKET_ACTION_FORWARD),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rif1)).Build(),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue(llV4IP)).Build(),
+	})
+
+	// 5. NoHostRoute=true skips HostV4Table.
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry:         &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: []byte{192, 0, 2, 20}},
+		DstMacAddress: mac1,
+		NoHostRoute:   proto.Bool(true),
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(NoHostRoute=true) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 1 {
+		t.Fatalf("NoHostRoute=true add count = %d, want 1", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+
+	// 6. RemoveNeighborEntry removes from NeighborTable first, then HostV4Table.
+	remsBefore := len(dplane.gotEntryRemoveReqs)
+	if _, err := c.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: v4Entry}); err != nil {
+		t.Fatalf("RemoveNeighborEntry(v4) failed: %v", err)
+	}
+	if len(dplane.gotEntryRemoveReqs)-remsBefore != 2 {
+		t.Fatalf("RemoveNeighborEntry(v4) remove count = %d, want 2", len(dplane.gotEntryRemoveReqs)-remsBefore)
+	}
+	if got := dplane.gotEntryRemoveReqs[remsBefore].GetTableId().GetObjectId().GetId(); got != NeighborTable {
+		t.Fatalf("first remove table = %s, want %s", got, NeighborTable)
+	}
+	if got := dplane.gotEntryRemoveReqs[remsBefore+1].GetTableId().GetObjectId().GetId(); got != HostV4Table {
+		t.Fatalf("second remove table = %s, want %s", got, HostV4Table)
+	}
+
+	// 7. SetNeighborEntryAttribute tests on llV4Entry.
+	// 7a. Toggle NoHostRoute false -> true: removes HostV4Table WITHOUT touching NeighborTable.
+	addsBefore = len(dplane.gotEntryAddReqs)
+	remsBefore = len(dplane.gotEntryRemoveReqs)
+	if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+		Entry:       llV4Entry,
+		NoHostRoute: proto.Bool(true),
+	}); err != nil {
+		t.Fatalf("SetNeighborEntryAttribute(NoHostRoute=true) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs) != addsBefore {
+		t.Fatalf("SetNeighborEntryAttribute(NoHostRoute=true) unexpectedly modified NeighborTable (%d adds)", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+	if len(dplane.gotEntryRemoveReqs)-remsBefore != 1 || dplane.gotEntryRemoveReqs[remsBefore].GetTableId().GetObjectId().GetId() != HostV4Table {
+		t.Fatalf("SetNeighborEntryAttribute(NoHostRoute=true) did not remove HostV4Table entry cleanly")
+	}
+
+	// 7b. Toggle NoHostRoute true -> false: installs HostV4Table WITHOUT touching NeighborTable.
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+		Entry:       llV4Entry,
+		NoHostRoute: proto.Bool(false),
+	}); err != nil {
+		t.Fatalf("SetNeighborEntryAttribute(NoHostRoute=false) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 1 {
+		t.Fatalf("SetNeighborEntryAttribute(NoHostRoute=false) add count = %d, want 1", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+	checkHostAdd(dplane.gotEntryAddReqs[addsBefore], HostV4Table, vrID, llV4IP, []*fwdpb.ActionDesc{
+		computePacketAction(saipb.PacketAction_PACKET_ACTION_FORWARD),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rif1)).Build(),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue(llV4IP)).Build(),
+	})
+
+	// 7c. Update PacketAction & MetaData: updates HostV4Table WITHOUT touching NeighborTable.
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+		Entry:        llV4Entry,
+		PacketAction: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+		MetaData:     proto.Uint32(42),
+	}); err != nil {
+		t.Fatalf("SetNeighborEntryAttribute(DROP+MetaData) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 1 {
+		t.Fatalf("SetNeighborEntryAttribute(DROP+MetaData) add count = %d, want 1", len(dplane.gotEntryAddReqs)-addsBefore)
+	}
+	checkHostAdd(dplane.gotEntryAddReqs[addsBefore], HostV4Table, vrID, llV4IP, []*fwdpb.ActionDesc{
+		computePacketAction(saipb.PacketAction_PACKET_ACTION_DROP),
+		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_32).
+			WithFieldIDInstance(routeDstMeta).WithValue(binary.BigEndian.AppendUint32(nil, 42))).Build(),
+	})
+
+	// 7d. Update DstMacAddress updates NeighborTable only and preserves persisted attr.
+	addsBefore = len(dplane.gotEntryAddReqs)
+	if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+		Entry:         llV4Entry,
+		DstMacAddress: mac2,
+	}); err != nil {
+		t.Fatalf("SetNeighborEntryAttribute(DstMacAddress) failed: %v", err)
+	}
+	if len(dplane.gotEntryAddReqs)-addsBefore != 1 || dplane.gotEntryAddReqs[addsBefore].GetTableId().GetObjectId().GetId() != NeighborTable {
+		t.Fatalf("SetNeighborEntryAttribute(DstMacAddress) did not update NeighborTable only")
+	}
+
+	// 8. Multi-RIF ownership safety.
+	sharedIP := []byte{192, 0, 2, 50}
+	sharedR1 := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: sharedIP}
+	sharedR2 := &saipb.NeighborEntry{SwitchId: 1, RifId: rif2, IpAddress: sharedIP}
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry: sharedR1, DstMacAddress: mac1,
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(sharedR1) failed: %v", err)
+	}
+	if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+		Entry: sharedR2, DstMacAddress: mac2,
+	}); err != nil {
+		t.Fatalf("CreateNeighborEntry(sharedR2) failed: %v", err)
+	}
+	// Removing RIF1 neighbor must NOT remove RIF2's HostV4Table entry.
+	remsBefore = len(dplane.gotEntryRemoveReqs)
+	if _, err := c.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: sharedR1}); err != nil {
+		t.Fatalf("RemoveNeighborEntry(sharedR1) failed: %v", err)
+	}
+	if len(dplane.gotEntryRemoveReqs)-remsBefore != 1 || dplane.gotEntryRemoveReqs[remsBefore].GetTableId().GetObjectId().GetId() != NeighborTable {
+		t.Fatalf("RemoveNeighborEntry(sharedR1) removed wrong tables: got %d removes", len(dplane.gotEntryRemoveReqs)-remsBefore)
+	}
+	// Removing RIF2 neighbor DOES remove NeighborTable + HostV4Table.
+	remsBefore = len(dplane.gotEntryRemoveReqs)
+	if _, err := c.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: sharedR2}); err != nil {
+		t.Fatalf("RemoveNeighborEntry(sharedR2) failed: %v", err)
+	}
+	if len(dplane.gotEntryRemoveReqs)-remsBefore != 2 ||
+		dplane.gotEntryRemoveReqs[remsBefore].GetTableId().GetObjectId().GetId() != NeighborTable ||
+		dplane.gotEntryRemoveReqs[remsBefore+1].GetTableId().GetObjectId().GetId() != HostV4Table {
+		t.Fatalf("RemoveNeighborEntry(sharedR2) did not remove both NeighborTable and HostV4Table")
+	}
+
+	// 9. Rollback, validation, loopback RIF, and packet action coverage.
+	t.Run("rollback on host add error and Reset", func(t *testing.T) {
+		rbDplane := &fakeSwitchDataplane{
+			addErrOnCall: 2, // 1st call = NeighborTable, 2nd call = HostV4Table
+		}
+		rbClient, rbMgr, rbStop := newTestNeighbor(t, rbDplane)
+		defer rbStop()
+		rbMgr.SetType(fmt.Sprint(rif1), saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+		rbMgr.StoreAttributes(rif1, &saipb.RouterInterfaceAttribute{VirtualRouterId: proto.Uint64(vrID)})
+
+		rbEntry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: []byte{192, 0, 2, 77}}
+		if _, err := rbClient.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: rbEntry, DstMacAddress: mac1,
+		}); err == nil {
+			t.Fatalf("expected CreateNeighborEntry to fail when HostV4Table add fails")
+		}
+		if len(rbDplane.gotEntryRemoveReqs) != 1 || rbDplane.gotEntryRemoveReqs[0].GetTableId().GetObjectId().GetId() != NeighborTable {
+			t.Fatalf("expected NeighborTable rollback remove, got %v", rbDplane.gotEntryRemoveReqs)
+		}
+
+		// Overwrite rollback restores old DstMacAddress when Host Table add fails.
+		rbDplane.addErrOnCall = 0
+		if _, err := rbClient.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: rbEntry, DstMacAddress: mac1,
+		}); err != nil {
+			t.Fatalf("CreateNeighborEntry after clearing error failed: %v", err)
+		}
+		rbDplane.addErrCount = 0
+		rbDplane.addErrOnCall = 2 // 1st call = NeighborTable(mac2), 2nd call = HostV4Table fails
+		addsBeforeRB := len(rbDplane.gotEntryAddReqs)
+		if _, err := rbClient.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: rbEntry, DstMacAddress: mac2,
+		}); err == nil {
+			t.Fatalf("expected overwrite CreateNeighborEntry to fail when HostV4Table add fails")
+		}
+		if len(rbDplane.gotEntryAddReqs)-addsBeforeRB != 2 {
+			t.Fatalf("expected NeighborTable(mac2) + rollback NeighborTable(mac1), got %d adds", len(rbDplane.gotEntryAddReqs)-addsBeforeRB)
+		}
+		restored := rbDplane.gotEntryAddReqs[len(rbDplane.gotEntryAddReqs)-1]
+		if restored.GetTableId().GetObjectId().GetId() != NeighborTable ||
+			!bytes.Equal(restored.GetEntries()[0].GetActions()[0].GetUpdate().GetValue(), mac1) {
+			t.Fatalf("expected NeighborTable rollback to restore mac1, got %v", restored)
+		}
+
+		sw := &saiSwitch{
+			vlan:            &vlan{},
+			port:            &port{},
+			hostif:          &hostif{},
+			macTracker:      newMacTracker(rbDplane, &dplaneopts.Options{}),
+			neighbor:        &neighbor{hostRoutes: map[neighborHostKey]hostTableKey{{rifID: rif1, ip: "x"}: {table: HostV4Table}}, hostOwners: map[hostTableKey]uint64{{table: HostV4Table}: rif1}},
+			routerInterface: &routerInterface{},
+			tunnel:          &tunnel{},
+		}
+		sw.Reset()
+		if len(sw.neighbor.hostRoutes) != 0 || len(sw.neighbor.hostOwners) != 0 {
+			t.Fatalf("saiSwitch.Reset() did not clear neighbor hostRoutes/hostOwners")
+		}
+	})
+
+	t.Run("SetNeighborEntryAttribute validation and packet actions", func(t *testing.T) {
+		if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{}); errdiff.Check(err, "InvalidArgument") != "" {
+			t.Fatalf("SetNeighborEntryAttribute(nil entry) got %v, want InvalidArgument", err)
+		}
+		missingEntry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: []byte{192, 0, 2, 250}}
+		addsBeforeMissing := len(dplane.gotEntryAddReqs)
+		if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+			Entry:         missingEntry,
+			DstMacAddress: mac1,
+		}); errdiff.Check(err, "NotFound") != "" {
+			t.Fatalf("SetNeighborEntryAttribute(missing) got %v, want NotFound", err)
+		}
+		if len(dplane.gotEntryAddReqs) != addsBeforeMissing {
+			t.Fatalf("SetNeighborEntryAttribute(missing) unexpectedly mutated dataplane")
+		}
+
+		// TRANSIT (BitCount=2, val=1), COPY (TRAP), and COPY_CANCEL (DENY) on neighbor host routes.
+		paEntry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: []byte{192, 0, 2, 88}}
+		if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: paEntry, DstMacAddress: mac1, PacketAction: saipb.PacketAction_PACKET_ACTION_TRANSIT.Enum(),
+		}); err != nil {
+			t.Fatalf("CreateNeighborEntry(TRANSIT) failed: %v", err)
+		}
+		checkHostAdd(dplane.gotEntryAddReqs[len(dplane.gotEntryAddReqs)-1], HostV4Table, vrID, []byte{192, 0, 2, 88}, []*fwdpb.ActionDesc{
+			computePacketAction(saipb.PacketAction_PACKET_ACTION_TRANSIT),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rif1)).Build(),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue([]byte{192, 0, 2, 88})).Build(),
+		})
+
+		if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+			Entry: paEntry, PacketAction: saipb.PacketAction_PACKET_ACTION_COPY.Enum(),
+		}); err != nil {
+			t.Fatalf("SetNeighborEntryAttribute(COPY) failed: %v", err)
+		}
+		checkHostAdd(dplane.gotEntryAddReqs[len(dplane.gotEntryAddReqs)-1], HostV4Table, vrID, []byte{192, 0, 2, 88}, []*fwdpb.ActionDesc{
+			computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP),
+		})
+
+		if _, err := c.SetNeighborEntryAttribute(ctx, &saipb.SetNeighborEntryAttributeRequest{
+			Entry: paEntry, PacketAction: saipb.PacketAction_PACKET_ACTION_COPY_CANCEL.Enum(),
+		}); err != nil {
+			t.Fatalf("SetNeighborEntryAttribute(COPY_CANCEL) failed: %v", err)
+		}
+		checkHostAdd(dplane.gotEntryAddReqs[len(dplane.gotEntryAddReqs)-1], HostV4Table, vrID, []byte{192, 0, 2, 88}, []*fwdpb.ActionDesc{
+			computePacketAction(saipb.PacketAction_PACKET_ACTION_DENY),
+		})
+	})
+
+	t.Run("loopback RIF skips Host Table", func(t *testing.T) {
+		const loRIF = uint64(30)
+		mgr.SetType(fmt.Sprint(loRIF), saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+		mgr.StoreAttributes(loRIF, &saipb.RouterInterfaceAttribute{
+			Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK.Enum(),
+			VirtualRouterId: proto.Uint64(vrID),
+		})
+		addsBeforeLo := len(dplane.gotEntryAddReqs)
+		if _, err := c.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry:         &saipb.NeighborEntry{SwitchId: 1, RifId: loRIF, IpAddress: []byte{192, 0, 2, 99}},
+			DstMacAddress: mac1,
+		}); err != nil {
+			t.Fatalf("CreateNeighborEntry(loopback RIF) failed: %v", err)
+		}
+		if len(dplane.gotEntryAddReqs)-addsBeforeLo != 1 || dplane.gotEntryAddReqs[addsBeforeLo].GetTableId().GetObjectId().GetId() != NeighborTable {
+			t.Fatalf("loopback RIF neighbor should only add NeighborTable entry, got %d adds", len(dplane.gotEntryAddReqs)-addsBeforeLo)
+		}
+	})
+
+	t.Run("RemoveNeighborEntry atomicity", func(t *testing.T) {
+		rmDplane := &removeErrDataplane{fakeSwitchDataplane: &fakeSwitchDataplane{}}
+		rmClient, rmMgr, rmStop := newTestNeighbor(t, rmDplane)
+		defer rmStop()
+		rmMgr.SetType(fmt.Sprint(rif1), saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE)
+		rmMgr.StoreAttributes(rif1, &saipb.RouterInterfaceAttribute{VirtualRouterId: proto.Uint64(vrID)})
+
+		rmEntry := &saipb.NeighborEntry{SwitchId: 1, RifId: rif1, IpAddress: []byte{192, 0, 2, 66}}
+		if _, err := rmClient.CreateNeighborEntry(ctx, &saipb.CreateNeighborEntryRequest{
+			Entry: rmEntry, DstMacAddress: mac1,
+		}); err != nil {
+			t.Fatalf("CreateNeighborEntry failed: %v", err)
+		}
+
+		// Failure on NeighborTable remove must NOT touch HostV4Table or maps.
+		rmDplane.removeErrOnCall = 1
+		if _, err := rmClient.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: rmEntry}); err == nil {
+			t.Fatalf("expected RemoveNeighborEntry to fail on NeighborTable error")
+		}
+		if len(rmDplane.gotEntryRemoveReqs) != 0 {
+			t.Fatalf("expected 0 successful removes on NeighborTable failure, got %d", len(rmDplane.gotEntryRemoveReqs))
+		}
+
+		// Failure on HostV4Table remove (2nd remove call) must restore NeighborTable to mac1.
+		rmDplane.removeErrCount = 0
+		rmDplane.removeErrOnCall = 2
+		addsBeforeRM := len(rmDplane.gotEntryAddReqs)
+		if _, err := rmClient.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: rmEntry}); err == nil {
+			t.Fatalf("expected RemoveNeighborEntry to fail on HostV4Table error")
+		}
+		if len(rmDplane.gotEntryAddReqs)-addsBeforeRM != 1 ||
+			rmDplane.gotEntryAddReqs[addsBeforeRM].GetTableId().GetObjectId().GetId() != NeighborTable {
+			t.Fatalf("expected NeighborTable restore on HostV4Table remove error, got %v", rmDplane.gotEntryAddReqs[addsBeforeRM:])
+		}
+		// Maps must remain intact so a subsequent clean RemoveNeighborEntry removes both tables.
+		rmDplane.removeErrOnCall = 0
+		rmDplane.gotEntryRemoveReqs = nil
+		if _, err := rmClient.RemoveNeighborEntry(ctx, &saipb.RemoveNeighborEntryRequest{Entry: rmEntry}); err != nil {
+			t.Fatalf("retry RemoveNeighborEntry failed: %v", err)
+		}
+		if len(rmDplane.gotEntryRemoveReqs) != 2 ||
+			rmDplane.gotEntryRemoveReqs[0].GetTableId().GetObjectId().GetId() != NeighborTable ||
+			rmDplane.gotEntryRemoveReqs[1].GetTableId().GetObjectId().GetId() != HostV4Table {
+			t.Fatalf("retry RemoveNeighborEntry did not remove [NeighborTable, HostV4Table], got %v", rmDplane.gotEntryRemoveReqs)
+		}
+	})
+}
+
+type removeErrDataplane struct {
+	*fakeSwitchDataplane
+	removeErrOnCall int
+	removeErrCount  int
+}
+
+func (r *removeErrDataplane) TableEntryRemove(ctx context.Context, req *fwdpb.TableEntryRemoveRequest) (*fwdpb.TableEntryRemoveReply, error) {
+	r.removeErrCount++
+	if r.removeErrOnCall != 0 && r.removeErrCount == r.removeErrOnCall {
+		return nil, fmt.Errorf("injected TableEntryRemove error")
+	}
+	return r.fakeSwitchDataplane.TableEntryRemove(ctx, req)
+}
+
+func TestNeighborGleaningE2E(t *testing.T) {
+	e := newHostifE2EEnv(t)
+
+	routeClient := saipb.NewRouteClient(e.conn)
+	neighClient := saipb.NewNeighborClient(e.conn)
+	portClient := saipb.NewPortClient(e.conn)
+	rifClient := saipb.NewRouterInterfaceClient(e.conn)
+
+	p2MAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	hostMAC := net.HardwareAddr{0x02, 0x00, 0xbb, 0x00, 0x00, 0x99}
+
+	// Connected IPv6 and IPv4 subnets -> p2RIF (default NeighborMissPacketAction = TRAP).
+	e.mustOK(routeClient.CreateRouteEntry(e.ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: e.swID, VrId: e.vrID,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("2001:db8:2::").To16(), Mask: net.CIDRMask(64, 128)},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(e.p2RIFID),
+	}))
+	e.mustOK(routeClient.CreateRouteEntry(e.ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: e.swID, VrId: e.vrID,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("192.0.2.0").To4(), Mask: net.CIDRMask(24, 32)},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(e.p2RIFID),
+	}))
+
+	buildIPv4 := func(dstMAC net.HardwareAddr, srcIP, dstIP string, ttl uint8) []byte {
+		eth := &layers.Ethernet{SrcMAC: e.srcMAC, DstMAC: dstMAC, EthernetType: layers.EthernetTypeIPv4}
+		ip4 := &layers.IPv4{Version: 4, IHL: 5, TTL: ttl, Protocol: layers.IPProtocolUDP, SrcIP: net.ParseIP(srcIP).To4(), DstIP: net.ParseIP(dstIP).To4()}
+		udp := &layers.UDP{SrcPort: 1234, DstPort: 5678}
+		e.must(udp.SetNetworkLayerForChecksum(ip4), "SetNetworkLayerForChecksum(v4)")
+		buf := gopacket.NewSerializeBuffer()
+		e.must(gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, eth, ip4, udp, gopacket.Payload([]byte("hello-v4"))), "SerializeLayers(v4)")
+		return buf.Bytes()
+	}
+
+	pktV6 := e.buildIPv6(e.routerMAC, "2001:db8:1::2", "2001:db8:2::99", layers.IPProtocolUDP, 64,
+		&layers.UDP{SrcPort: 1234, DstPort: 5678}, gopacket.Payload([]byte("hello-v6")))
+	pktV4 := buildIPv4(e.routerMAC, "198.51.100.2", "192.0.2.99", 64)
+
+	inject := func(pkt []byte) {
+		e.must(e.srv.InjectPacket(
+			&fwdpb.ContextId{Id: e.srv.ID()},
+			&fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(e.p1ID)}},
+			fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET,
+			slices.Clone(pkt), nil, false, fwdpb.PortAction_PORT_ACTION_INPUT,
+		), "InjectPacket")
+	}
+
+	expectPuntedUnmodified := func(name string, pkt []byte, isV6 bool) {
+		t.Helper()
+		inject(pkt)
+		po, _ := waitChan(t, e.cpuCh, true, name, "CPU")
+		if po.GetPacket().GetHostPort() != e.p1HostifID {
+			t.Fatalf("%s: CPU HostPort = %d, want %d", name, po.GetPacket().GetHostPort(), e.p1HostifID)
+		}
+		waitChan(t, e.p2Port.txCh, false, name, "p2")
+
+		parsed := gopacket.NewPacket(po.GetPacket().GetFrame(), layers.LayerTypeEthernet, gopacket.Default)
+		ethLayer, ok := parsed.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+		if !ok {
+			t.Fatalf("%s: missing Ethernet layer in punted frame", name)
+		}
+		if !bytes.Equal(ethLayer.SrcMAC, e.srcMAC) || !bytes.Equal(ethLayer.DstMAC, e.routerMAC) {
+			t.Fatalf("%s: punted MACs modified: src=%v dst=%v, want src=%v dst=%v", name, ethLayer.SrcMAC, ethLayer.DstMAC, e.srcMAC, e.routerMAC)
+		}
+		if isV6 {
+			ip6, ok := parsed.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
+			if !ok {
+				t.Fatalf("%s: missing IPv6 layer in punted frame", name)
+			}
+			if ip6.HopLimit != 64 {
+				t.Fatalf("%s: punted IPv6 HopLimit = %d, want 64 (unmodified)", name, ip6.HopLimit)
+			}
+		} else {
+			ip4, ok := parsed.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+			if !ok {
+				t.Fatalf("%s: missing IPv4 layer in punted frame", name)
+			}
+			if ip4.TTL != 64 {
+				t.Fatalf("%s: punted IPv4 TTL = %d, want 64 (unmodified)", name, ip4.TTL)
+			}
+		}
+	}
+
+	expectForwarded := func(name string, pkt []byte, isV6 bool) {
+		t.Helper()
+		inject(pkt)
+		waitChan(t, e.cpuCh, false, name, "CPU")
+		txFrame, _ := waitChan(t, e.p2Port.txCh, true, name, "p2")
+
+		parsed := gopacket.NewPacket(txFrame, layers.LayerTypeEthernet, gopacket.Default)
+		ethLayer, ok := parsed.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+		if !ok {
+			t.Fatalf("%s: missing Ethernet layer in forwarded frame", name)
+		}
+		if !bytes.Equal(ethLayer.SrcMAC, p2MAC) || !bytes.Equal(ethLayer.DstMAC, hostMAC) {
+			t.Fatalf("%s: forwarded MACs = src=%v dst=%v, want src=%v dst=%v", name, ethLayer.SrcMAC, ethLayer.DstMAC, p2MAC, hostMAC)
+		}
+		if isV6 {
+			ip6, ok := parsed.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
+			if !ok {
+				t.Fatalf("%s: missing IPv6 layer in forwarded frame", name)
+			}
+			if ip6.HopLimit != 63 {
+				t.Fatalf("%s: forwarded IPv6 HopLimit = %d, want 63", name, ip6.HopLimit)
+			}
+		} else {
+			ip4, ok := parsed.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+			if !ok {
+				t.Fatalf("%s: missing IPv4 layer in forwarded frame", name)
+			}
+			if ip4.TTL != 63 {
+				t.Fatalf("%s: forwarded IPv4 TTL = %d, want 63", name, ip4.TTL)
+			}
+		}
+	}
+
+	// Test 1: Unresolved IPv6 & IPv4 hit glean route and punt unmodified to CPU.
+	expectPuntedUnmodified("unresolved IPv6", pktV6, true)
+	expectPuntedUnmodified("unresolved IPv4", pktV4, false)
+
+	// Test 2: Neighbor resolved -> forwarded via Host Table out p2 with rewritten MACs & TTL/HopLimit=63.
+	nV6 := &saipb.NeighborEntry{SwitchId: e.swID, RifId: e.p2RIFID, IpAddress: net.ParseIP("2001:db8:2::99").To16()}
+	nV4 := &saipb.NeighborEntry{SwitchId: e.swID, RifId: e.p2RIFID, IpAddress: net.ParseIP("192.0.2.99").To4()}
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{Entry: nV6, DstMacAddress: hostMAC}))
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{Entry: nV4, DstMacAddress: hostMAC}))
+
+	expectForwarded("resolved IPv6", pktV6, true)
+	expectForwarded("resolved IPv4", pktV4, false)
+
+	// Test 3: Neighbor removed -> reverts to glean punt unmodified.
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV6}))
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV4}))
+	expectPuntedUnmodified("removed IPv6", pktV6, true)
+	expectPuntedUnmodified("removed IPv4", pktV4, false)
+
+	// Test 4: NoHostRoute=true skips Host Table so packet still hits glean route and punts to CPU.
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{
+		Entry: nV6, DstMacAddress: hostMAC, NoHostRoute: proto.Bool(true),
+	}))
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{
+		Entry: nV4, DstMacAddress: hostMAC, NoHostRoute: proto.Bool(true),
+	}))
+	expectPuntedUnmodified("NoHostRoute IPv6", pktV6, true)
+	expectPuntedUnmodified("NoHostRoute IPv4", pktV4, false)
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV6}))
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV4}))
+
+	// Test 4b: SetNeighborEntryAttribute toggling NoHostRoute false -> true -> false preserves MAC and routes cleanly.
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{Entry: nV6, DstMacAddress: hostMAC}))
+	e.mustOK(neighClient.CreateNeighborEntry(e.ctx, &saipb.CreateNeighborEntryRequest{Entry: nV4, DstMacAddress: hostMAC}))
+	expectForwarded("SetAttr NoHostRoute initial forward IPv6", pktV6, true)
+	expectForwarded("SetAttr NoHostRoute initial forward IPv4", pktV4, false)
+	e.mustOK(neighClient.SetNeighborEntryAttribute(e.ctx, &saipb.SetNeighborEntryAttributeRequest{Entry: nV6, NoHostRoute: proto.Bool(true)}))
+	e.mustOK(neighClient.SetNeighborEntryAttribute(e.ctx, &saipb.SetNeighborEntryAttributeRequest{Entry: nV4, NoHostRoute: proto.Bool(true)}))
+	expectPuntedUnmodified("SetAttr NoHostRoute=true IPv6", pktV6, true)
+	expectPuntedUnmodified("SetAttr NoHostRoute=true IPv4", pktV4, false)
+	e.mustOK(neighClient.SetNeighborEntryAttribute(e.ctx, &saipb.SetNeighborEntryAttributeRequest{Entry: nV6, NoHostRoute: proto.Bool(false)}))
+	e.mustOK(neighClient.SetNeighborEntryAttribute(e.ctx, &saipb.SetNeighborEntryAttributeRequest{Entry: nV4, NoHostRoute: proto.Bool(false)}))
+	expectForwarded("SetAttr NoHostRoute=false restored forward IPv6", pktV6, true)
+	expectForwarded("SetAttr NoHostRoute=false restored forward IPv4", pktV4, false)
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV6}))
+	e.mustOK(neighClient.RemoveNeighborEntry(e.ctx, &saipb.RemoveNeighborEntryRequest{Entry: nV4}))
+
+	// Test 5: RIF NeighborMissPacketAction = DROP drops unresolved packets.
+	p3ID := e.mustOID(portClient.CreatePort(e.ctx, &saipb.CreatePortRequest{Switch: e.swID, HwLaneList: []uint32{3}, AdminState: proto.Bool(true)}))
+	p3RIFID := e.mustOID(rifClient.CreateRouterInterface(e.ctx, &saipb.CreateRouterInterfaceRequest{
+		Switch: e.swID, Type: saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
+		PortId: proto.Uint64(p3ID), VirtualRouterId: proto.Uint64(e.vrID),
+		SrcMacAddress:            net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x03},
+		NeighborMissPacketAction: saipb.PacketAction_PACKET_ACTION_DROP.Enum(),
+	}))
+	fwdCtx, err := e.srv.FindContext(&fwdpb.ContextId{Id: e.srv.ID()})
+	e.must(err, "FindContext")
+	pm := fwdCtx.FakePortManager.(*capturingFakePortMgr)
+	pm.mu.Lock()
+	p3Port := pm.ports["3"]
+	pm.mu.Unlock()
+
+	e.mustOK(routeClient.CreateRouteEntry(e.ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: e.swID, VrId: e.vrID,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("2001:db8:3::").To16(), Mask: net.CIDRMask(64, 128)},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(p3RIFID),
+	}))
+	e.mustOK(routeClient.CreateRouteEntry(e.ctx, &saipb.CreateRouteEntryRequest{
+		Entry: &saipb.RouteEntry{
+			SwitchId: e.swID, VrId: e.vrID,
+			Destination: &saipb.IpPrefix{Addr: net.ParseIP("198.51.100.0").To4(), Mask: net.CIDRMask(24, 32)},
+		},
+		PacketAction: saipb.PacketAction_PACKET_ACTION_FORWARD.Enum(),
+		NextHopId:    proto.Uint64(p3RIFID),
+	}))
+
+	dropPktV6 := e.buildIPv6(e.routerMAC, "2001:db8:1::2", "2001:db8:3::99", layers.IPProtocolUDP, 64,
+		&layers.UDP{SrcPort: 1234, DstPort: 5678}, gopacket.Payload([]byte("drop-v6")))
+	dropPktV4 := buildIPv4(e.routerMAC, "198.51.100.2", "198.51.100.99", 64)
+
+	inject(dropPktV6)
+	waitChan(t, e.cpuCh, false, "RIF miss DROP IPv6", "CPU")
+	waitChan(t, p3Port.txCh, false, "RIF miss DROP IPv6", "p3")
+
+	inject(dropPktV4)
+	waitChan(t, e.cpuCh, false, "RIF miss DROP IPv4", "CPU")
+	waitChan(t, p3Port.txCh, false, "RIF miss DROP IPv4", "p3")
+
+	// Test 6: CreateHostifTrap with HOSTIF_TRAP_TYPE_NEIGHBOR_MISS succeeds.
+	e.mustOK(e.hostifClient.CreateHostifTrap(e.ctx, &saipb.CreateHostifTrapRequest{
+		Switch:       e.swID,
+		TrapType:     saipb.HostifTrapType_HOSTIF_TRAP_TYPE_NEIGHBOR_MISS.Enum(),
+		PacketAction: saipb.PacketAction_PACKET_ACTION_TRAP.Enum(),
+	}))
 }
 

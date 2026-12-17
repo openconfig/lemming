@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 
@@ -36,48 +37,262 @@ import (
 	fwdpb "github.com/openconfig/lemming/proto/forwarding"
 )
 
+type neighborHostKey struct {
+	rifID uint64
+	ip    string
+}
+
+type hostTableKey struct {
+	table string
+	vrID  uint64
+	ip    string
+}
+
 type neighbor struct {
 	saipb.UnimplementedNeighborServer
-	mgr       *attrmgr.AttrMgr
-	dataplane switchDataplaneAPI
+	mgr        *attrmgr.AttrMgr
+	dataplane  switchDataplaneAPI
+	mu         sync.Mutex
+	hostRoutes map[neighborHostKey]hostTableKey
+	hostOwners map[hostTableKey]uint64
 }
 
 func newNeighbor(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server) *neighbor {
 	n := &neighbor{
-		mgr:       mgr,
-		dataplane: dataplane,
+		mgr:        mgr,
+		dataplane:  dataplane,
+		hostRoutes: make(map[neighborHostKey]hostTableKey),
+		hostOwners: make(map[hostTableKey]uint64),
 	}
 	saipb.RegisterNeighborServer(s, n)
 	return n
 }
 
-// CreateNeighborEntry adds a neighbor to the neighbor table.
-func (n *neighbor) CreateNeighborEntry(ctx context.Context, req *saipb.CreateNeighborEntryRequest) (*saipb.CreateNeighborEntryResponse, error) {
-	entry := fwdconfig.TableEntryAddRequest(n.dataplane.ID(), NeighborTable).AppendEntry(fwdconfig.EntryDesc(fwdconfig.ExactEntry(
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetEntry().GetRifId()),
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithBytes(req.GetEntry().GetIpAddress()),
-	)), fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).WithValue(req.GetDstMacAddress()),
-	).Build()
+func (n *neighbor) Reset() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.hostRoutes = make(map[neighborHostKey]hostTableKey)
+	n.hostOwners = make(map[hostTableKey]uint64)
+}
 
-	if _, err := n.dataplane.TableEntryAdd(ctx, entry); err != nil {
+func (n *neighbor) hostRouteTarget(entry *saipb.NeighborEntry, noHostRoute bool) (hostTableKey, bool, error) {
+	if noHostRoute || entry == nil || entry.GetRifId() == 0 {
+		return hostTableKey{}, false, nil
+	}
+	ip := entry.GetIpAddress()
+	var table string
+	switch len(ip) {
+	case net.IPv4len:
+		table = HostV4Table
+	case net.IPv6len:
+		if net.IP(ip).IsLinkLocalUnicast() {
+			return hostTableKey{}, false, nil
+		}
+		table = HostV6Table
+	default:
+		return hostTableKey{}, false, nil
+	}
+	rifID := entry.GetRifId()
+	if n.mgr.GetType(fmt.Sprint(rifID)) != saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE {
+		return hostTableKey{}, false, nil
+	}
+	rifAttr := &saipb.RouterInterfaceAttribute{}
+	if err := n.mgr.PopulateAllAttributes(fmt.Sprint(rifID), rifAttr); err != nil {
+		return hostTableKey{}, false, err
+	}
+	if rifAttr.GetType() == saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_LOOPBACK {
+		return hostTableKey{}, false, nil
+	}
+	return hostTableKey{
+		table: table,
+		vrID:  rifAttr.GetVirtualRouterId(),
+		ip:    string(ip),
+	}, true, nil
+}
+
+func (n *neighbor) buildNeighborTableAdd(entry *saipb.NeighborEntry, dstMAC []byte) *fwdpb.TableEntryAddRequest {
+	return fwdconfig.TableEntryAddRequest(n.dataplane.ID(), NeighborTable).AppendEntry(
+		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(entry.GetRifId()),
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithBytes(entry.GetIpAddress()),
+		)),
+		fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).WithValue(dstMAC),
+	).Build()
+}
+
+func (n *neighbor) buildNeighborTableRemove(entry *saipb.NeighborEntry) *fwdpb.TableEntryRemoveRequest {
+	desc := fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(entry.GetRifId()),
+		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithBytes(entry.GetIpAddress()),
+	)).Build()
+	return &fwdpb.TableEntryRemoveRequest{
+		ContextId: &fwdpb.ContextId{Id: n.dataplane.ID()},
+		TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NeighborTable}},
+		EntryDesc: desc,
+	}
+}
+
+func computeNonForwardingPacketAction(act saipb.PacketAction) *fwdpb.ActionDesc {
+	switch act {
+	case saipb.PacketAction_PACKET_ACTION_TRAP, saipb.PacketAction_PACKET_ACTION_COPY:
+		return computePacketAction(saipb.PacketAction_PACKET_ACTION_TRAP)
+	case saipb.PacketAction_PACKET_ACTION_DENY, saipb.PacketAction_PACKET_ACTION_COPY_CANCEL:
+		return computePacketAction(saipb.PacketAction_PACKET_ACTION_DENY)
+	default:
+		return computePacketAction(saipb.PacketAction_PACKET_ACTION_DROP)
+	}
+}
+
+func (n *neighbor) buildHostTableEntry(hk hostTableKey, rifID uint64, packetAction saipb.PacketAction, metaData *uint32) (*fwdpb.TableEntryAddRequest, error) {
+	if packetAction == saipb.PacketAction_PACKET_ACTION_UNSPECIFIED {
+		packetAction = saipb.PacketAction_PACKET_ACTION_FORWARD
+	}
+	var actions []*fwdpb.ActionDesc
+	switch packetAction {
+	case saipb.PacketAction_PACKET_ACTION_FORWARD, saipb.PacketAction_PACKET_ACTION_TRANSIT, saipb.PacketAction_PACKET_ACTION_LOG:
+		actions = append(actions,
+			computePacketAction(packetAction),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(rifID)).Build(),
+			fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithValue([]byte(hk.ip))).Build(),
+		)
+	case saipb.PacketAction_PACKET_ACTION_DROP, saipb.PacketAction_PACKET_ACTION_DENY, saipb.PacketAction_PACKET_ACTION_TRAP, saipb.PacketAction_PACKET_ACTION_COPY, saipb.PacketAction_PACKET_ACTION_COPY_CANCEL:
+		actions = append(actions, computeNonForwardingPacketAction(packetAction))
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unsupported neighbor packet action: %v", packetAction)
+	}
+	if metaData != nil {
+		actions = append(actions, fwdconfig.Action(
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_32).
+				WithFieldIDInstance(routeDstMeta).WithValue(binary.BigEndian.AppendUint32(nil, *metaData)),
+		).Build())
+	}
+
+	req := fwdconfig.TableEntryAddRequest(n.dataplane.ID(), hk.table).AppendEntry(
+		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(hk.vrID),
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte(hk.ip)),
+		)),
+	).Build()
+	req.Entries[0].Actions = actions
+	return req, nil
+}
+
+func (n *neighbor) buildHostTableRemove(hk hostTableKey) *fwdpb.TableEntryRemoveRequest {
+	return fwdconfig.TableEntryRemoveRequest(n.dataplane.ID(), hk.table).AppendEntry(
+		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(hk.vrID),
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes([]byte(hk.ip)),
+		)),
+	).Build()
+}
+
+// CreateNeighborEntry adds a neighbor to the neighbor table and, when applicable, the host table.
+func (n *neighbor) CreateNeighborEntry(ctx context.Context, req *saipb.CreateNeighborEntryRequest) (*saipb.CreateNeighborEntryResponse, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	var existedInMgr bool
+	oldAttr := &saipb.NeighborEntryAttribute{}
+	if req.GetEntry() != nil {
+		if pBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req.GetEntry()); err == nil {
+			existedInMgr = n.mgr.Exists(string(pBytes))
+			if existedInMgr {
+				if err := n.mgr.PopulateAllAttributes(string(pBytes), oldAttr); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	hk, install, err := n.hostRouteTarget(req.GetEntry(), req.GetNoHostRoute())
+	if err != nil {
 		return nil, err
+	}
+	nk := neighborHostKey{rifID: req.GetEntry().GetRifId(), ip: string(req.GetEntry().GetIpAddress())}
+
+	var hostReq *fwdpb.TableEntryAddRequest
+	if install {
+		hostReq, err = n.buildHostTableEntry(hk, nk.rifID, req.GetPacketAction(), req.MetaData)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := n.dataplane.TableEntryAdd(ctx, n.buildNeighborTableAdd(req.GetEntry(), req.GetDstMacAddress())); err != nil {
+		return nil, err
+	}
+
+	rollbackNeighborTable := func() {
+		if existedInMgr && oldAttr.DstMacAddress != nil {
+			_, _ = n.dataplane.TableEntryAdd(ctx, n.buildNeighborTableAdd(req.GetEntry(), oldAttr.GetDstMacAddress()))
+		} else if !existedInMgr {
+			if _, tracked := n.hostRoutes[nk]; !tracked {
+				_, _ = n.dataplane.TableEntryRemove(ctx, n.buildNeighborTableRemove(req.GetEntry()))
+			}
+		}
+	}
+
+	if install {
+		if _, err := n.dataplane.TableEntryAdd(ctx, hostReq); err != nil {
+			rollbackNeighborTable()
+			return nil, err
+		}
+		if oldKey, existed := n.hostRoutes[nk]; existed && oldKey != hk && n.hostOwners[oldKey] == nk.rifID {
+			if _, err := n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(oldKey)); err != nil {
+				_, _ = n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(hk))
+				rollbackNeighborTable()
+				return nil, err
+			}
+			delete(n.hostOwners, oldKey)
+		}
+		n.hostRoutes[nk] = hk
+		n.hostOwners[hk] = nk.rifID
+	} else if oldKey, existed := n.hostRoutes[nk]; existed {
+		if n.hostOwners[oldKey] == nk.rifID {
+			if _, err := n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(oldKey)); err != nil {
+				rollbackNeighborTable()
+				return nil, err
+			}
+			delete(n.hostOwners, oldKey)
+		}
+		delete(n.hostRoutes, nk)
 	}
 	return &saipb.CreateNeighborEntryResponse{}, nil
 }
 
-// CreateNeighborEntry adds a neighbor to the neighbor table.
+// RemoveNeighborEntry removes a neighbor from the neighbor table and, if owned, the host table.
 func (n *neighbor) RemoveNeighborEntry(ctx context.Context, req *saipb.RemoveNeighborEntryRequest) (*saipb.RemoveNeighborEntryResponse, error) {
-	entry := fwdconfig.EntryDesc(fwdconfig.ExactEntry(
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetEntry().GetRifId()),
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithBytes(req.GetEntry().GetIpAddress()),
-	)).Build()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 
-	if _, err := n.dataplane.TableEntryRemove(ctx, &fwdpb.TableEntryRemoveRequest{
-		ContextId: &fwdpb.ContextId{Id: n.dataplane.ID()},
-		TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: NeighborTable}},
-		EntryDesc: entry,
-	}); err != nil {
+	oldAttr := &saipb.NeighborEntryAttribute{}
+	if req.GetEntry() != nil {
+		if pBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req.GetEntry()); err == nil {
+			if err := n.mgr.PopulateAllAttributes(string(pBytes), oldAttr); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if _, err := n.dataplane.TableEntryRemove(ctx, n.buildNeighborTableRemove(req.GetEntry())); err != nil {
 		return nil, err
+	}
+
+	nk := neighborHostKey{rifID: req.GetEntry().GetRifId(), ip: string(req.GetEntry().GetIpAddress())}
+	if hk, existed := n.hostRoutes[nk]; existed {
+		if n.hostOwners[hk] == nk.rifID {
+			if _, err := n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(hk)); err != nil {
+				if oldAttr.DstMacAddress != nil {
+					_, _ = n.dataplane.TableEntryAdd(ctx, n.buildNeighborTableAdd(req.GetEntry(), oldAttr.GetDstMacAddress()))
+				}
+				return nil, err
+			}
+			delete(n.hostOwners, hk)
+		}
+		delete(n.hostRoutes, nk)
 	}
 	return &saipb.RemoveNeighborEntryResponse{}, nil
 }
@@ -108,17 +323,98 @@ func (n *neighbor) CreateNeighborEntries(ctx context.Context, re *saipb.CreateNe
 	return resp, nil
 }
 
-// SetNeighborEntryAttribute updates the attribute for the neighbor entry.
-// TODO: Update neighbor table to use attrmgr to persist other fields besides mac address.
+// SetNeighborEntryAttribute updates attributes for the neighbor entry.
 func (n *neighbor) SetNeighborEntryAttribute(ctx context.Context, req *saipb.SetNeighborEntryAttributeRequest) (*saipb.SetNeighborEntryAttributeResponse, error) {
-	entry := fwdconfig.TableEntryAddRequest(n.dataplane.ID(), NeighborTable).AppendEntry(fwdconfig.EntryDesc(fwdconfig.ExactEntry(
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64(req.GetEntry().GetRifId()),
-		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithBytes(req.GetEntry().GetIpAddress()),
-	)), fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_MAC_DST).WithValue(req.GetDstMacAddress()),
-	).Build()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 
-	if _, err := n.dataplane.TableEntryAdd(ctx, entry); err != nil {
+	if req.GetEntry() == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing neighbor entry")
+	}
+	pBytes, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req.GetEntry())
+	if err != nil {
 		return nil, err
+	}
+	if !n.mgr.Exists(string(pBytes)) {
+		return nil, status.Errorf(codes.NotFound, "neighbor entry not found")
+	}
+	oldAttr := &saipb.NeighborEntryAttribute{}
+	if err := n.mgr.PopulateAllAttributes(string(pBytes), oldAttr); err != nil {
+		return nil, err
+	}
+
+	var (
+		updateHost bool
+		hk         hostTableKey
+		install    bool
+		hostReq    *fwdpb.TableEntryAddRequest
+	)
+	nk := neighborHostKey{rifID: req.GetEntry().GetRifId(), ip: string(req.GetEntry().GetIpAddress())}
+	if req.NoHostRoute != nil || req.PacketAction != nil || req.MetaData != nil {
+		updateHost = true
+		noHostRoute := oldAttr.GetNoHostRoute()
+		if req.NoHostRoute != nil {
+			noHostRoute = req.GetNoHostRoute()
+		}
+		packetAction := oldAttr.GetPacketAction()
+		if req.PacketAction != nil {
+			packetAction = req.GetPacketAction()
+		}
+		metaData := oldAttr.MetaData
+		if req.MetaData != nil {
+			metaData = req.MetaData
+		}
+
+		hk, install, err = n.hostRouteTarget(req.GetEntry(), noHostRoute)
+		if err != nil {
+			return nil, err
+		}
+		if install {
+			hostReq, err = n.buildHostTableEntry(hk, nk.rifID, packetAction, metaData)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if req.DstMacAddress != nil {
+		if _, err := n.dataplane.TableEntryAdd(ctx, n.buildNeighborTableAdd(req.GetEntry(), req.GetDstMacAddress())); err != nil {
+			return nil, err
+		}
+	}
+
+	restoreNeighborMAC := func() {
+		if req.DstMacAddress != nil && oldAttr.DstMacAddress != nil {
+			_, _ = n.dataplane.TableEntryAdd(ctx, n.buildNeighborTableAdd(req.GetEntry(), oldAttr.GetDstMacAddress()))
+		}
+	}
+
+	if updateHost {
+		if install {
+			if _, err := n.dataplane.TableEntryAdd(ctx, hostReq); err != nil {
+				restoreNeighborMAC()
+				return nil, err
+			}
+			if oldKey, existed := n.hostRoutes[nk]; existed && oldKey != hk && n.hostOwners[oldKey] == nk.rifID {
+				if _, err := n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(oldKey)); err != nil {
+					_, _ = n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(hk))
+					restoreNeighborMAC()
+					return nil, err
+				}
+				delete(n.hostOwners, oldKey)
+			}
+			n.hostRoutes[nk] = hk
+			n.hostOwners[hk] = nk.rifID
+		} else if oldKey, existed := n.hostRoutes[nk]; existed {
+			if n.hostOwners[oldKey] == nk.rifID {
+				if _, err := n.dataplane.TableEntryRemove(ctx, n.buildHostTableRemove(oldKey)); err != nil {
+					restoreNeighborMAC()
+					return nil, err
+				}
+				delete(n.hostOwners, oldKey)
+			}
+			delete(n.hostRoutes, nk)
+		}
 	}
 	return &saipb.SetNeighborEntryAttributeResponse{}, nil
 }
@@ -667,118 +963,152 @@ func newRoute(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc.Server
 // routeDstMeta is the key to PACKET_ATTRIBUTE_32 field for routing table metadata.
 const routeDstMeta = 0
 
-// CreateRouteEntry creates a new route entry.
-func (r *route) CreateRouteEntry(ctx context.Context, req *saipb.CreateRouteEntryRequest) (*saipb.CreateRouteEntryResponse, error) {
+func (r *route) buildRouteEntry(ctx context.Context, routeEntry *saipb.RouteEntry, packetAction saipb.PacketAction, nextHopID uint64, metaData *uint32) (*fwdpb.TableEntryAddRequest, bool, error) {
+	if packetAction == saipb.PacketAction_PACKET_ACTION_UNSPECIFIED {
+		packetAction = saipb.PacketAction_PACKET_ACTION_FORWARD
+	}
+
 	fib := FIBV6Table
-	if len(req.GetEntry().GetDestination().GetAddr()) == 4 {
+	if len(routeEntry.GetDestination().GetAddr()) == 4 {
 		fib = FIBV4Table
 	}
 
-	if req.PacketAction == nil {
-		req.PacketAction = saipb.PacketAction_PACKET_ACTION_FORWARD.Enum()
-	}
-
-	entry := fwdconfig.TableEntryAddRequest(r.dataplane.ID(), fib).AppendEntry(fwdconfig.EntryDesc(
-		fwdconfig.PrefixEntry(
-			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(req.GetEntry().GetVrId()),
-			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
-				req.GetEntry().GetDestination().GetAddr(),
-				req.GetEntry().GetDestination().GetMask(),
-			),
-		),
-	))
-
-	forward := true
-	if req.GetPacketAction() == saipb.PacketAction_PACKET_ACTION_DROP ||
-		req.GetPacketAction() == saipb.PacketAction_PACKET_ACTION_TRAP ||
-		req.GetPacketAction() == saipb.PacketAction_PACKET_ACTION_DENY {
-		forward = false
-	}
-	nextType := r.mgr.GetType(fmt.Sprint(req.GetNextHopId()))
-
-	actions := []fwdconfig.ActionDescBuilder{}
-
-	// If the packet action is drop, then next hop is optional.
-	if forward {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBitOp(1, 0).WithValue([]byte{1}))
-		switch nextType {
-		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP:
-			actions = append(actions,
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_ID).WithUint64Value(req.GetNextHopId()),
-				fwdconfig.LookupAction(NHTable),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP_GROUP:
-			actions = append(actions,
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_GROUP_ID).WithUint64Value(req.GetNextHopId()),
-				fwdconfig.LookupAction(NHGTable),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE:
-			actions = append(actions,
-				// Set the next hop IP in the packet's metadata.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST),
-				// Set the output iface.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(req.GetNextHopId()),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_PORT:
-			attrReq := &saipb.GetSwitchAttributeRequest{
-				Oid:      req.GetEntry().GetSwitchId(),
-				AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_CPU_PORT},
-			}
-			resp := &saipb.GetSwitchAttributeResponse{}
-			if err := r.mgr.PopulateAttributes(attrReq, resp); err != nil {
-				return nil, err
-			}
-			if req.GetNextHopId() == *resp.Attr.CpuPort {
-				_, err := r.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(r.dataplane.ID(), trapTableID).
-					AppendEntry(
-						fwdconfig.EntryDesc(fwdconfig.FlowEntry(
-							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
-								req.GetEntry().GetDestination().GetAddr(),
-								req.GetEntry().GetDestination().GetMask()),
-							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(req.GetEntry().GetVrId()))),
-						fwdconfig.TransmitAction(fmt.Sprint(req.GetNextHopId())).WithImmediate(true)).
-					Build())
-				if err != nil {
-					return nil, status.Errorf(codes.Internal, "failed to add next IP2ME route: %v", nextType)
-				}
-				return &saipb.CreateRouteEntryResponse{}, nil
-			}
-			actions = append(actions,
-				// Set the next hop IP in the packet's metadata.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST),
-				// Set the output port.
-				fwdconfig.TransmitAction(fmt.Sprint(req.GetNextHopId())),
-			)
-		default:
-			return nil, status.Errorf(codes.InvalidArgument, "unknown next hop type: %v", nextType)
-		}
-	} else {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBitOp(1, 0).WithValue([]byte{0}))
+	var actions []*fwdpb.ActionDesc
+	switch packetAction {
+	case saipb.PacketAction_PACKET_ACTION_DROP,
+		saipb.PacketAction_PACKET_ACTION_TRAP,
+		saipb.PacketAction_PACKET_ACTION_DENY,
+		saipb.PacketAction_PACKET_ACTION_COPY,
+		saipb.PacketAction_PACKET_ACTION_COPY_CANCEL:
+		actions = append(actions, computeNonForwardingPacketAction(packetAction))
 
 		isZeroMask := true
-		for _, b := range req.GetEntry().GetDestination().GetMask() {
+		for _, b := range routeEntry.GetDestination().GetMask() {
 			if b != 0 {
 				isZeroMask = false
 				break
 			}
 		}
-		if isZeroMask {
+		if isZeroMask && (packetAction == saipb.PacketAction_PACKET_ACTION_DROP || packetAction == saipb.PacketAction_PACKET_ACTION_DENY) {
 			counterID := "LPM6_MISS_COUNTER"
 			if fib == FIBV4Table {
 				counterID = "LPM4_MISS_COUNTER"
 			}
-			actions = append(actions, fwdconfig.FlowCounterAction(counterID))
+			actions = append(actions, fwdconfig.Action(fwdconfig.FlowCounterAction(counterID)).Build())
 		}
+	case saipb.PacketAction_PACKET_ACTION_FORWARD,
+		saipb.PacketAction_PACKET_ACTION_TRANSIT,
+		saipb.PacketAction_PACKET_ACTION_LOG:
+		nextType := r.mgr.GetType(fmt.Sprint(nextHopID))
+		switch nextType {
+		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP:
+			actions = append(actions,
+				computePacketAction(packetAction),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_ID).WithUint64Value(nextHopID)).Build(),
+				fwdconfig.Action(fwdconfig.LookupAction(NHTable)).Build(),
+			)
+		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP_GROUP:
+			actions = append(actions,
+				computePacketAction(packetAction),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_GROUP_ID).WithUint64Value(nextHopID)).Build(),
+				fwdconfig.Action(fwdconfig.LookupAction(NHGTable)).Build(),
+			)
+		case saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE:
+			rifAttr := &saipb.RouterInterfaceAttribute{}
+			if err := r.mgr.PopulateAllAttributes(fmt.Sprint(nextHopID), rifAttr); err != nil {
+				return nil, false, err
+			}
+			missAction := rifAttr.GetNeighborMissPacketAction()
+			if missAction == saipb.PacketAction_PACKET_ACTION_UNSPECIFIED {
+				missAction = saipb.PacketAction_PACKET_ACTION_TRAP
+			}
+			switch missAction {
+			case saipb.PacketAction_PACKET_ACTION_TRAP, saipb.PacketAction_PACKET_ACTION_COPY, saipb.PacketAction_PACKET_ACTION_DROP, saipb.PacketAction_PACKET_ACTION_DENY, saipb.PacketAction_PACKET_ACTION_COPY_CANCEL:
+				actions = append(actions, computeNonForwardingPacketAction(missAction))
+			case saipb.PacketAction_PACKET_ACTION_FORWARD, saipb.PacketAction_PACKET_ACTION_TRANSIT, saipb.PacketAction_PACKET_ACTION_LOG:
+				actions = append(actions,
+					computePacketAction(missAction),
+					// Set the next hop IP in the packet's metadata.
+					fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST)).Build(),
+					// Set the output iface.
+					fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(nextHopID)).Build(),
+				)
+			default:
+				return nil, false, status.Errorf(codes.InvalidArgument, "unsupported neighbor miss packet action: %v", missAction)
+			}
+		case saipb.ObjectType_OBJECT_TYPE_PORT:
+			attrReq := &saipb.GetSwitchAttributeRequest{
+				Oid:      routeEntry.GetSwitchId(),
+				AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_CPU_PORT},
+			}
+			resp := &saipb.GetSwitchAttributeResponse{}
+			if err := r.mgr.PopulateAttributes(attrReq, resp); err != nil {
+				return nil, false, err
+			}
+			if nextHopID == *resp.Attr.CpuPort {
+				_, err := r.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(r.dataplane.ID(), trapTableID).
+					AppendEntry(
+						fwdconfig.EntryDesc(fwdconfig.FlowEntry(
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
+								routeEntry.GetDestination().GetAddr(),
+								routeEntry.GetDestination().GetMask()),
+							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(routeEntry.GetVrId()))),
+						fwdconfig.TransmitAction(fmt.Sprint(nextHopID)).WithImmediate(true)).
+					Build())
+				if err != nil {
+					return nil, false, status.Errorf(codes.Internal, "failed to add next IP2ME route: %v", nextType)
+				}
+				return nil, true, nil
+			}
+			actions = append(actions,
+				computePacketAction(packetAction),
+				// Set the next hop IP in the packet's metadata.
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST)).Build(),
+				// Set the output port.
+				fwdconfig.Action(fwdconfig.TransmitAction(fmt.Sprint(nextHopID))).Build(),
+			)
+		default:
+			return nil, false, status.Errorf(codes.InvalidArgument, "unknown next hop type: %v", nextType)
+		}
+	default:
+		return nil, false, status.Errorf(codes.InvalidArgument, "unsupported packet action: %v", packetAction)
 	}
-	if req.MetaData != nil {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_32).
-			WithFieldIDInstance(routeDstMeta).WithValue(binary.BigEndian.AppendUint32(nil, req.GetMetaData())))
-	}
-	entry.AppendActions(actions...)
 
-	route := entry.Build()
-	_, err := r.dataplane.TableEntryAdd(ctx, route)
+	if metaData != nil {
+		actions = append(actions, fwdconfig.Action(
+			fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_32).
+				WithFieldIDInstance(routeDstMeta).WithValue(binary.BigEndian.AppendUint32(nil, *metaData)),
+		).Build())
+	}
+
+	built := fwdconfig.TableEntryAddRequest(r.dataplane.ID(), fib).AppendEntry(fwdconfig.EntryDesc(
+		fwdconfig.PrefixEntry(
+			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(routeEntry.GetVrId()),
+			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
+				routeEntry.GetDestination().GetAddr(),
+				routeEntry.GetDestination().GetMask(),
+			),
+		),
+	)).Build()
+	built.Entries[0].Actions = actions
+	return built, false, nil
+}
+
+// CreateRouteEntry creates a new route entry.
+func (r *route) CreateRouteEntry(ctx context.Context, req *saipb.CreateRouteEntryRequest) (*saipb.CreateRouteEntryResponse, error) {
+	if req.PacketAction == nil {
+		req.PacketAction = saipb.PacketAction_PACKET_ACTION_FORWARD.Enum()
+	}
+
+	route, ip2me, err := r.buildRouteEntry(ctx, req.GetEntry(), req.GetPacketAction(), req.GetNextHopId(), req.MetaData)
 	if err != nil {
+		return nil, err
+	}
+	if ip2me {
+		return &saipb.CreateRouteEntryResponse{}, nil
+	}
+
+	if _, err := r.dataplane.TableEntryAdd(ctx, route); err != nil {
 		return nil, err
 	}
 	return &saipb.CreateRouteEntryResponse{}, nil
@@ -788,7 +1118,7 @@ func (r *route) SetRouteEntryAttribute(ctx context.Context, req *saipb.SetRouteE
 	resp := &saipb.GetRouteEntryAttributeResponse{
 		Attr: &saipb.RouteEntryAttribute{},
 	}
-	pBytes, err := proto.Marshal(req.GetEntry())
+	pBytes, err := proto.MarshalOptions{Deterministic: true}.Marshal(req.GetEntry())
 	if err != nil {
 		return nil, err
 	}
@@ -813,112 +1143,15 @@ func (r *route) SetRouteEntryAttribute(ctx context.Context, req *saipb.SetRouteE
 		metaData = req.MetaData
 	}
 
-	fib := FIBV6Table
-	if len(req.GetEntry().GetDestination().GetAddr()) == 4 {
-		fib = FIBV4Table
-	}
-
-	entry := fwdconfig.TableEntryAddRequest(r.dataplane.ID(), fib).AppendEntry(fwdconfig.EntryDesc(
-		fwdconfig.PrefixEntry(
-			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(req.GetEntry().GetVrId()),
-			fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
-				req.GetEntry().GetDestination().GetAddr(),
-				req.GetEntry().GetDestination().GetMask(),
-			),
-		),
-	))
-
-	forward := true
-	if packetAction == saipb.PacketAction_PACKET_ACTION_DROP ||
-		packetAction == saipb.PacketAction_PACKET_ACTION_TRAP ||
-		packetAction == saipb.PacketAction_PACKET_ACTION_DENY {
-		forward = false
-	}
-	nextType := r.mgr.GetType(fmt.Sprint(nextHopID))
-
-	actions := []fwdconfig.ActionDescBuilder{}
-
-	// If the packet action is drop, then next hop is optional.
-	if forward {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBitOp(1, 0).WithValue([]byte{1}))
-		switch nextType {
-		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP:
-			actions = append(actions,
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_ID).WithUint64Value(nextHopID),
-				fwdconfig.LookupAction(NHTable),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_NEXT_HOP_GROUP:
-			actions = append(actions,
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_GROUP_ID).WithUint64Value(nextHopID),
-				fwdconfig.LookupAction(NHGTable),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_ROUTER_INTERFACE:
-			actions = append(actions,
-				// Set the next hop IP in the packet's metadata.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST),
-				// Set the output iface.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_OUTPUT_IFACE).WithUint64Value(nextHopID),
-			)
-		case saipb.ObjectType_OBJECT_TYPE_PORT:
-			attrReq := &saipb.GetSwitchAttributeRequest{
-				Oid:      req.GetEntry().GetSwitchId(),
-				AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_CPU_PORT},
-			}
-			resp := &saipb.GetSwitchAttributeResponse{}
-			if err := r.mgr.PopulateAttributes(attrReq, resp); err != nil {
-				return nil, err
-			}
-			if nextHopID == *resp.Attr.CpuPort {
-				_, err := r.dataplane.TableEntryAdd(ctx, fwdconfig.TableEntryAddRequest(r.dataplane.ID(), trapTableID).
-					AppendEntry(
-						fwdconfig.EntryDesc(fwdconfig.FlowEntry(
-							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST).WithBytes(
-								req.GetEntry().GetDestination().GetAddr(),
-								req.GetEntry().GetDestination().GetMask()),
-							fwdconfig.PacketFieldMaskedBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_VRF).WithUint64(req.GetEntry().GetVrId()))),
-						fwdconfig.TransmitAction(fmt.Sprint(nextHopID)).WithImmediate(true)).
-					Build())
-				if err != nil {
-					return nil, status.Errorf(codes.Internal, "failed to add next IP2ME route: %v", nextType)
-				}
-				return &saipb.SetRouteEntryAttributeResponse{}, nil
-			}
-			actions = append(actions,
-				// Set the next hop IP in the packet's metadata.
-				fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_COPY, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_IP).WithFieldSrc(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST),
-				// Set the output port.
-				fwdconfig.TransmitAction(fmt.Sprint(nextHopID)),
-			)
-		default:
-			return nil, status.Errorf(codes.InvalidArgument, "unknown next hop type: %v", nextType)
-		}
-	} else {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_BIT_WRITE, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBitOp(1, 0).WithValue([]byte{0}))
-
-		isZeroMask := true
-		for _, b := range req.GetEntry().GetDestination().GetMask() {
-			if b != 0 {
-				isZeroMask = false
-				break
-			}
-		}
-		if isZeroMask {
-			counterID := "LPM6_MISS_COUNTER"
-			if fib == FIBV4Table {
-				counterID = "LPM4_MISS_COUNTER"
-			}
-			actions = append(actions, fwdconfig.FlowCounterAction(counterID))
-		}
-	}
-	if metaData != nil {
-		actions = append(actions, fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ATTRIBUTE_32).
-			WithFieldIDInstance(routeDstMeta).WithValue(binary.BigEndian.AppendUint32(nil, *metaData)))
-	}
-	entry.AppendActions(actions...)
-
-	route := entry.Build()
-	_, err = r.dataplane.TableEntryAdd(ctx, route)
+	route, ip2me, err := r.buildRouteEntry(ctx, req.GetEntry(), packetAction, nextHopID, metaData)
 	if err != nil {
+		return nil, err
+	}
+	if ip2me {
+		return &saipb.SetRouteEntryAttributeResponse{}, nil
+	}
+
+	if _, err := r.dataplane.TableEntryAdd(ctx, route); err != nil {
 		return nil, err
 	}
 
