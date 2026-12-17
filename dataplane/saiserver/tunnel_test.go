@@ -2195,15 +2195,20 @@ func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
 		name                      string
 		dst                       string
 		outerTOS, innerTOS        uint8
+		outerTTL                  uint8
 		wantDrop                  bool
 		wantTOS, wantTTL          uint8
 		switchDecapToUniformFirst bool
 	}{
-		{name: "RFC6040 CE+NotECT drop", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xb8, wantDrop: true},
-		{name: "RFC6040 CE+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xba, wantTOS: 0xbb, wantTTL: 63},
-		{name: "RFC6040 ECT1+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x29, innerTOS: 0xba, wantTOS: 0xb9, wantTTL: 63},
-		{name: "live UNIFORM decap", dst: "20.20.20.99", outerTOS: 0x28, innerTOS: 0xba, wantTOS: 0x2a, wantTTL: 49, switchDecapToUniformFirst: true},
-		{name: "COPY_FROM_OUTER+default UNIFORM", dst: "20.20.20.100", outerTOS: 0x2b, innerTOS: 0xb8, wantTOS: 0x2b, wantTTL: 49},
+		{name: "PIPE outer HL=0 drop", dst: "20.20.20.99", outerTOS: 0x00, innerTOS: 0x00, outerTTL: 0, wantDrop: true},
+		{name: "PIPE outer HL=1 forward", dst: "20.20.20.99", outerTOS: 0x00, innerTOS: 0x00, outerTTL: 1, wantTOS: 0x00, wantTTL: 63},
+		{name: "RFC6040 CE+NotECT drop", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xb8, outerTTL: 50, wantDrop: true},
+		{name: "RFC6040 CE+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x2b, innerTOS: 0xba, outerTTL: 50, wantTOS: 0xbb, wantTTL: 63},
+		{name: "RFC6040 ECT1+ECT0 PIPE", dst: "20.20.20.99", outerTOS: 0x29, innerTOS: 0xba, outerTTL: 50, wantTOS: 0xb9, wantTTL: 63},
+		{name: "live UNIFORM decap", dst: "20.20.20.99", outerTOS: 0x28, innerTOS: 0xba, outerTTL: 50, wantTOS: 0x2a, wantTTL: 49, switchDecapToUniformFirst: true},
+		{name: "UNIFORM outer HL=0 drop", dst: "20.20.20.99", outerTOS: 0x00, innerTOS: 0x00, outerTTL: 0, wantDrop: true},
+		{name: "UNIFORM outer HL=1 drop", dst: "20.20.20.99", outerTOS: 0x00, innerTOS: 0x00, outerTTL: 1, wantDrop: true},
+		{name: "COPY_FROM_OUTER+default UNIFORM", dst: "20.20.20.100", outerTOS: 0x2b, innerTOS: 0xb8, outerTTL: 50, wantTOS: 0x2b, wantTTL: 49},
 	} {
 		if tc.switchDecapToUniformFirst {
 			_, err = tunClient.SetTunnelAttribute(ctx, &saipb.SetTunnelAttributeRequest{
@@ -2211,7 +2216,7 @@ func TestTunnelQoSDecapModesAndVrId(t *testing.T) {
 			})
 			must(err, "SetTunnelAttribute(decap UNIFORM)")
 		}
-		out, ok := sendRaw(wrapVXLAN(tc.dst, tc.outerTOS, 50, ipv4Frame("198.51.100.10", tc.innerTOS, 64)))
+		out, ok := sendRaw(wrapVXLAN(tc.dst, tc.outerTOS, tc.outerTTL, ipv4Frame("198.51.100.10", tc.innerTOS, 64)))
 		if ok == tc.wantDrop {
 			t.Fatalf("%s: got delivered=%v, want drop=%v", tc.name, ok, tc.wantDrop)
 		}

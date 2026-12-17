@@ -203,8 +203,9 @@ const (
 	invalidIngress        = "invalid-ingress"
 	invalidIngressV4Table = "invalid-ingress-v4"
 	invalidIngressV6Table = "invalid-ingress-v6"
-	decapTTLTable         = "decap-ttl"
-	decapDSCPTable        = "decap-dscp"
+	decapTTLTable           = "decap-ttl"
+	decapOuterTTLGuardTable = "decap-outer-ttl-guard"
+	decapDSCPTable          = "decap-dscp"
 	decapECNCopyTable     = "decap-ecn-copy"
 	decapECNGuardTable    = "decap-ecn-guard"
 	decapEcnTable         = "decap-ecn"
@@ -1377,6 +1378,37 @@ func (sw *saiSwitch) createDecapQoSTables(ctx context.Context) error {
 			return err
 		}
 	}
+	// Drop encapsulated packets with outer TTL/Hop-Limit == 0 before decap so
+	// PIPE-mode tunnels do not discard the invalid outer HL=0 and forward the
+	// inner packet. Outer HL == 1 remains valid for tunnel termination.
+	if _, err := sw.dataplane.TableCreate(ctx, &fwdpb.TableCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: sw.dataplane.ID()},
+		Desc: &fwdpb.TableDesc{
+			TableId:   &fwdpb.TableId{ObjectId: &fwdpb.ObjectId{Id: decapOuterTTLGuardTable}},
+			TableType: fwdpb.TableType_TABLE_TYPE_EXACT,
+			Actions:   []*fwdpb.ActionDesc{{ActionType: fwdpb.ActionType_ACTION_TYPE_CONTINUE}},
+			Table: &fwdpb.TableDesc_Exact{
+				Exact: &fwdpb.ExactTableDesc{
+					FieldIds: []*fwdpb.PacketFieldId{{
+						Field: &fwdpb.PacketField{
+							FieldNum: fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP,
+						},
+					}},
+				},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	outerTTL0Req := fwdconfig.TableEntryAddRequest(sw.dataplane.ID(), decapOuterTTLGuardTable).
+		AppendEntry(
+			fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_HOP).WithBytes([]byte{0x00}))),
+			fwdconfig.DropAction(),
+		).Build()
+	if _, err := sw.dataplane.TableEntryAdd(ctx, outerTTL0Req); err != nil {
+		return err
+	}
+
 	return nil
 }
 

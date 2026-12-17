@@ -809,6 +809,7 @@ func (t *tunnel) buildTunnelTermActions(req *saipb.CreateTunnelTermTableEntryReq
 	// Apply decap TTL, DSCP, and ECN policies before stripping the outer IP header
 	// so outer IP is Instance 0 and inner IP is Instance 1.
 	if tunAttr != nil {
+		actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapOuterTTLGuardTable)).Build())
 		switch tunAttr.GetDecapTtlMode() {
 		case saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNSPECIFIED, saipb.TunnelTtlMode_TUNNEL_TTL_MODE_UNIFORM_MODEL:
 			actions = append(actions, fwdconfig.Action(fwdconfig.LookupAction(decapTTLTable)).Build())
