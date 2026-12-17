@@ -150,12 +150,14 @@ func (mgr *AttrMgr) Interceptor(ctx context.Context, req any, info *grpc.UnarySe
 			return nil, err
 		}
 	case strings.Contains(info.FullMethod, "Remove"):
-		switchID, ok := mgr.GetSwitchID()
-		if ok {
-			val := mgr.GetAttribute(switchID, int32(saipb.SwitchAttr_SWITCH_ATTR_RESTART_WARM))
-			if isWarm, ok := val.(bool); ok && isWarm {
-				slog.InfoContext(ctx, "attrmgr.Interceptor: Skipping attribute deletion for RemoveSwitch RPC during warm restart.")
-				return respMsg, nil
+		if info.FullMethod == saipb.Switch_RemoveSwitch_FullMethodName {
+			switchID, ok := mgr.GetSwitchID()
+			if ok {
+				val := mgr.GetAttribute(switchID, int32(saipb.SwitchAttr_SWITCH_ATTR_RESTART_WARM))
+				if isWarm, ok := val.(bool); ok && isWarm {
+					slog.InfoContext(ctx, "attrmgr.Interceptor: Skipping attribute deletion for RemoveSwitch RPC during warm restart.")
+					return respMsg, nil
+				}
 			}
 		}
 		id, err := mgr.getID(reqMsg, respMsg)
