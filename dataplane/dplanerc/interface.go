@@ -403,7 +403,7 @@ func (ni *Reconciler) createLAG(ctx context.Context, intf ocInterface, lagType o
 		Switch:          ni.switchID,
 		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_PORT.Enum(),
 		PortId:          &lagResp.Oid,
-		VirtualRouterId: proto.Uint64(0),
+		VirtualRouterId: proto.Uint64(ni.niDetail[fakedevice.DefaultNetworkInstance].vrOID),
 		SrcMacAddress:   l.Attrs().HardwareAddr,
 	})
 	if err != nil {
@@ -728,7 +728,7 @@ func (ni *Reconciler) createVLANSubIntf(ctx context.Context, intfRef ocInterface
 		Type:            saipb.RouterInterfaceType_ROUTER_INTERFACE_TYPE_SUB_PORT.Enum(),
 		PortId:          &rootPort.portID,
 		OuterVlanId:     proto.Uint32(uint32(config.GetSubinterface(intfRef.subintf).GetVlan().GetMatch().GetSingleTagged().GetVlanId())),
-		VirtualRouterId: proto.Uint64(0),
+		VirtualRouterId: proto.Uint64(ni.niDetail[fakedevice.DefaultNetworkInstance].vrOID),
 		SrcMacAddress:   rootPortAttr.GetAttr().SrcMacAddress,
 	})
 	if err != nil {
