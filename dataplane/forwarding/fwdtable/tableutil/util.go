@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package tableutil contains utilites used to implement tables in Lucius like
+// Package tableutil contains utilities used to implement tables in Lucius like
 // prefix, flow and exact match.
 package tableutil
 
@@ -42,14 +42,16 @@ func MakeKeyDesc(fields []*fwdpb.PacketFieldId) KeyDesc {
 // field absent in the desc, then the corresponding bytes are set to
 // zero. Each field is padded to the maximum size when forming the key.
 func (kd KeyDesc) MakePacketKey(packet fwdpacket.Packet) Key {
-	var k Key
+	if len(kd) == 0 {
+		return nil
+	}
+	k := make(Key, 0, kd.Size())
 	for _, id := range kd {
 		field, err := packet.Field(id)
 		if err != nil {
-			field = []byte{}
+			field = nil
 		}
-		field = fwdpacket.Pad(id, field)
-		k = append(k, field...)
+		k = fwdpacket.AppendPad(k, id, field)
 	}
 	return k
 }

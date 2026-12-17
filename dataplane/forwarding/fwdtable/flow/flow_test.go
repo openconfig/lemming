@@ -442,7 +442,7 @@ func TestFlowMapMatch(t *testing.T) {
 }
 
 // A testKey describes a key formed by a single packet field. The testKey
-// descibes the field's id  and bytes. The field contains size number of
+// describes the field's id  and bytes. The field contains size number of
 // bytes with value encoded at index 0.
 type testKey struct {
 	id    fwdpb.PacketFieldNum // id identifies the field in the key
@@ -470,7 +470,7 @@ func (k *testKey) mask() []byte {
 }
 
 // A testQualifier describes a qualifier formed by a single packet field. The
-// testKey descibes the field's id, set-id and packet bytes. The packet bytes
+// testKey describes the field's id, set-id and packet bytes. The packet bytes
 // are a slice of bytes contains size number of bytes with value encoded at
 // index 0. The packet field bytes must be a member of the forwarding set
 // referenced by the qualifier.
@@ -1046,4 +1046,65 @@ next:
 			}
 		}
 	}
+}
+
+type benchFieldPacket struct {
+	fwdpacket.Packet
+	fields map[fwdpacket.FieldID][]byte
+}
+
+var errBenchFieldMissing = errors.New("bench field missing")
+
+func (p *benchFieldPacket) Field(id fwdpacket.FieldID) ([]byte, error) {
+	if v, ok := p.fields[id]; ok {
+		return v, nil
+	}
+	return nil, errBenchFieldMissing
+}
+
+type benchParser struct{}
+
+func (benchParser) New(fwdpb.PacketHeaderId, []byte) (fwdpacket.Packet, error) { return nil, nil }
+func (benchParser) Validate(fwdpacket.FieldID, int) error                      { return nil }
+func (benchParser) MaxSize(id fwdpacket.FieldID) int {
+	switch id.Num {
+	case fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_TYPE:
+		return 2
+	case fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_SRC, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_ADDR_DST:
+		return 16
+	default:
+		return 1
+	}
+}
+
+func BenchmarkFieldListMakePacket(b *testing.B) {
+	fwdpacket.Register(benchParser{})
+	trapFields := map[fwdpacket.FieldID]bool{
+		fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_TYPE, 0): true,
+		fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, 0): true,
+		fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO, 0):   true,
+		fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ICMP_TYPE, 0):  true,
+	}
+	trapList := NewFieldList(trapFields)
+	emptyQualList := NewFieldList(nil)
+	pkt := &benchFieldPacket{
+		fields: map[fwdpacket.FieldID][]byte{
+			fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_TYPE, 0): {0x08, 0x00},
+			fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_VERSION, 0): {0x04},
+			fwdpacket.NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO, 0):   {0x11},
+		},
+	}
+
+	b.Run("make_packet_key_trap", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = trapList.MakePacketKey(pkt)
+		}
+	})
+	b.Run("make_packet_qualifier_empty", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = emptyQualList.MakePacketQualifier(pkt)
+		}
+	})
 }

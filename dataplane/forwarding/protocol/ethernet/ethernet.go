@@ -17,6 +17,7 @@ package ethernet
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/openconfig/lemming/dataplane/forwarding/infra/fwdpacket"
@@ -64,7 +65,7 @@ const (
 	nextIP4           = 0x0800       // IP4 payload.
 	nextIP6           = 0x86DD       // IP6 payload.
 	nextMPLSUnicast   = 0x8847       // MPLS Unicast
-	nextMPLSMulticast = 0x8848       // MPLS Mutlicast // TODO: Add support for this.
+	nextMPLSMulticast = 0x8848       // MPLS Multicast // TODO: Add support for this.
 	nextReserved      = 0xFFFF       // Opaque data.
 	Reserved          = nextReserved // Opaque data.
 )
@@ -140,11 +141,13 @@ func (eth *Ethernet) field(id fwdpacket.FieldID) frame.Field {
 	}
 }
 
+var errFieldNotFound = errors.New("ethernet: Field failed, field does not exist")
+
 // Field copies the specified bytes from the ethernet header.
 func (eth *Ethernet) Field(id fwdpacket.FieldID) ([]byte, error) {
 	field := eth.field(id)
 	if field == nil {
-		return nil, fmt.Errorf("ethernet: Field failed, field %v does not exist", id)
+		return nil, errFieldNotFound
 	}
 
 	if id.IsUDF {

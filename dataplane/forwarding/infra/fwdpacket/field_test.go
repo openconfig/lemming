@@ -15,6 +15,7 @@
 package fwdpacket
 
 import (
+	"slices"
 	"testing"
 
 	fwdpb "github.com/openconfig/lemming/proto/forwarding"
@@ -78,4 +79,86 @@ func TestFieldID(t *testing.T) {
 			t.Errorf("NewFieldID(%v) = %+v; want %+v.", test.fieldID, got, test.want)
 		}
 	}
+}
+
+type stubParser struct {
+	maxSizes map[FieldID]int
+}
+
+func (s stubParser) New(fwdpb.PacketHeaderId, []byte) (Packet, error) { return nil, nil }
+func (s stubParser) Validate(FieldID, int) error                      { return nil }
+func (s stubParser) MaxSize(id FieldID) int                           { return s.maxSizes[id] }
+
+func TestAppendPad(t *testing.T) {
+	prev := parser
+	t.Cleanup(func() { parser = prev })
+
+	id4 := NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_IP_PROTO, 0)
+	id2 := NewFieldIDFromNum(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_ETHER_TYPE, 0)
+	Register(stubParser{
+		maxSizes: map[FieldID]int{
+			id4: 4,
+			id2: 2,
+		},
+	})
+
+	tests := []struct {
+		name  string
+		dst   []byte
+		id    FieldID
+		field []byte
+		want  []byte
+	}{
+		{
+			name:  "short_field_left_padded",
+			dst:   []byte{0xaa},
+			id:    id4,
+			field: []byte{0x01, 0x02},
+			want:  []byte{0xaa, 0x00, 0x00, 0x01, 0x02},
+		},
+		{
+			name:  "exact_size_field",
+			dst:   []byte{0xaa},
+			id:    id2,
+			field: []byte{0x08, 0x00},
+			want:  []byte{0xaa, 0x08, 0x00},
+		},
+		{
+			name:  "empty_field_full_zero_pad",
+			dst:   nil,
+			id:    id4,
+			field: nil,
+			want:  []byte{0x00, 0x00, 0x00, 0x00},
+		},
+		{
+			name:  "oversized_field_appended_raw",
+			dst:   []byte{0xbb},
+			id:    id2,
+			field: []byte{0x01, 0x02, 0x03},
+			want:  []byte{0xbb, 0x01, 0x02, 0x03},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Ensure preallocated capacity with non-zero trailing bytes is zeroed by clear().
+			dst := make([]byte, len(tc.dst), len(tc.dst)+8)
+			copy(dst, tc.dst)
+			for i := len(tc.dst); i < cap(dst); i++ {
+				dst[:cap(dst)][i] = 0xff
+			}
+			got := AppendPad(dst, tc.id, tc.field)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("AppendPad(%x, %v, %x) = %x, want %x", tc.dst, tc.id, tc.field, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("nil_dst_short_field", func(t *testing.T) {
+		got := AppendPad(nil, id4, []byte{0x01, 0x02})
+		want := []byte{0x00, 0x00, 0x01, 0x02}
+		if !slices.Equal(got, want) {
+			t.Errorf("AppendPad(nil, %v, 0102) = %x, want %x", id4, got, want)
+		}
+	})
 }

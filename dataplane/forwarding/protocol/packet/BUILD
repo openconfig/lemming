@@ -12,6 +12,7 @@ go_test(
         "metadata_test.go",
         "mirror_test.go",
         "mpls_test.go",
+        "packet_field_test.go",
         "tcp_test.go",
         "tunnel_test.go",
         "udp_test.go",
