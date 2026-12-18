@@ -182,19 +182,6 @@ func wantPortAttr(portID uint64, lanes []uint32, adminState, autoNeg bool, vlanI
 	}
 }
 
-func wantPortVlanEntryReq(nid uint64, vlanID uint32) *fwdpb.TableEntryAddRequest {
-	req := fwdconfig.TableEntryAddRequest("foo", VlanTable).AppendEntry(
-		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
-			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_PORT_INPUT).WithUint64(nid),
-		)),
-	).Build()
-	req.Entries[0].Actions = []*fwdpb.ActionDesc{
-		fwdconfig.Action(fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)).Build(),
-		fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithUint64Value(uint64(vlanID))).Build(),
-	}
-	return req
-}
-
 func TestPipelines(t *testing.T) {
 	tests := []struct {
 		desc string
@@ -238,7 +225,8 @@ func TestPipelines(t *testing.T) {
 		got:  getL2Pipeline(),
 		want: []*fwdpb.ActionDesc{
 			fwdconfig.Action(fwdconfig.LookupAction(IngressActionTable)).Build(),
-			fwdconfig.Action(fwdconfig.LookupAction(outputTable)).Build(),
+			fwdconfig.Action(fwdconfig.LookupAction(VlanTable)).Build(),
+			fwdconfig.Action(fwdconfig.LookupAction(FloodTable)).Build(),
 			{ActionType: fwdpb.ActionType_ACTION_TYPE_OUTPUT},
 		},
 	}}
@@ -298,7 +286,6 @@ func TestCreatePort(t *testing.T) {
 				},
 			},
 		},
-		wantVlanReq:  wantPortVlanEntryReq(2, DefaultVlanId),
 		wantAttr:     wantPortAttr(2, []uint32{1}, true, true, DefaultVlanId, saipb.PortOperStatus_PORT_OPER_STATUS_UP),
 		wantPortList: []uint64{99, 2},
 	}, {
@@ -334,7 +321,6 @@ func TestCreatePort(t *testing.T) {
 				},
 			},
 		},
-		wantVlanReq:  wantPortVlanEntryReq(2, 100),
 		wantAttr:     wantPortAttr(2, []uint32{4, 5, 6, 7}, false, false, 100, saipb.PortOperStatus_PORT_OPER_STATUS_DOWN),
 		wantPortList: []uint64{2},
 	}, {
@@ -393,7 +379,6 @@ func TestCreatePort(t *testing.T) {
 				},
 			},
 		},
-		wantVlanReq:  wantPortVlanEntryReq(2, 0),
 		wantAttr:     wantPortAttr(2, []uint32{2}, true, false, 0, saipb.PortOperStatus_PORT_OPER_STATUS_UP),
 		wantPortList: []uint64{2},
 	}}
