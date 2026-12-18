@@ -346,8 +346,9 @@ func (hostif *hostif) CreateHostifTrap(ctx context.Context, req *saipb.CreateHos
 		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_NTPSERVER,
 		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_HTTPCLIENT,
 		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_HTTPSERVER,
-		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_P4RT:
-		// IP2ME routes are added to the FIB, do nothing here.
+		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_P4RT,
+		saipb.HostifTrapType_HOSTIF_TRAP_TYPE_NEIGHBOR_MISS:
+		// IP2ME routes and neighbor-miss glean routes are handled in the FIB, do nothing here.
 		return &saipb.CreateHostifTrapResponse{
 			Oid: id,
 		}, nil
