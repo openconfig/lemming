@@ -1686,6 +1686,7 @@ func (sw *saiSwitch) Reset() {
 	sw.port.Reset()
 	sw.hostif.Reset()
 	sw.macTracker.Reset()
+	sw.neighbor.Reset()
 	sw.routerInterface.Reset()
 	sw.tunnel.Reset()
 }
