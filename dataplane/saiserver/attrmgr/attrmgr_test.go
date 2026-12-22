@@ -277,3 +277,70 @@ func TestGetUint64SwitchID(t *testing.T) {
 		})
 	}
 }
+
+func TestInterceptorWarmRestartRemove(t *testing.T) {
+	noop := func(context.Context, any) (any, error) { return nil, nil }
+
+	mgr := New()
+	// Create switch with RESTART_WARM=true.
+	swResp, err := mgr.Interceptor(context.Background(), &saipb.CreateSwitchRequest{
+		RestartWarm: proto.Bool(true),
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Switch_CreateSwitch_FullMethodName}, func(context.Context, any) (any, error) {
+		return &saipb.CreateSwitchResponse{Oid: 1}, nil
+	})
+	if err != nil {
+		t.Fatalf("CreateSwitch() failed: %v", err)
+	}
+	swID := swResp.(*saipb.CreateSwitchResponse).GetOid()
+
+	// Create a non-switch object (port) while RESTART_WARM=true.
+	portResp, err := mgr.Interceptor(context.Background(), &saipb.CreatePortRequest{
+		Switch:     swID,
+		AdminState: proto.Bool(true),
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Port_CreatePort_FullMethodName}, func(context.Context, any) (any, error) {
+		return &saipb.CreatePortResponse{Oid: 2}, nil
+	})
+	if err != nil {
+		t.Fatalf("CreatePort() failed: %v", err)
+	}
+	portID := portResp.(*saipb.CreatePortResponse).GetOid()
+	if !mgr.Exists(fmt.Sprint(portID)) {
+		t.Fatalf("port %d not stored in attrmgr", portID)
+	}
+
+	// Non-switch Remove* RPC MUST still delete attributes when RESTART_WARM=true.
+	if _, err := mgr.Interceptor(context.Background(), &saipb.RemovePortRequest{
+		Oid: portID,
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Port_RemovePort_FullMethodName}, noop); err != nil {
+		t.Fatalf("RemovePort() failed: %v", err)
+	}
+	if mgr.Exists(fmt.Sprint(portID)) {
+		t.Errorf("RemovePort() leaked port %d attributes while SWITCH_ATTR_RESTART_WARM=true", portID)
+	}
+
+	// RemoveSwitch MUST skip attribute deletion when SWITCH_ATTR_RESTART_WARM=true.
+	if _, err := mgr.Interceptor(context.Background(), &saipb.RemoveSwitchRequest{
+		Oid: swID,
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Switch_RemoveSwitch_FullMethodName}, noop); err != nil {
+		t.Fatalf("RemoveSwitch(warm=true) failed: %v", err)
+	}
+	if !mgr.Exists(fmt.Sprint(swID)) {
+		t.Errorf("RemoveSwitch() deleted switch %d attributes while SWITCH_ATTR_RESTART_WARM=true", swID)
+	}
+
+	// Clear RESTART_WARM and verify RemoveSwitch deletes attributes normally.
+	if _, err := mgr.Interceptor(context.Background(), &saipb.SetSwitchAttributeRequest{
+		Oid:         swID,
+		RestartWarm: proto.Bool(false),
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Switch_SetSwitchAttribute_FullMethodName}, noop); err != nil {
+		t.Fatalf("SetSwitchAttribute(warm=false) failed: %v", err)
+	}
+	if _, err := mgr.Interceptor(context.Background(), &saipb.RemoveSwitchRequest{
+		Oid: swID,
+	}, &grpc.UnaryServerInfo{FullMethod: saipb.Switch_RemoveSwitch_FullMethodName}, noop); err != nil {
+		t.Fatalf("RemoveSwitch(warm=false) failed: %v", err)
+	}
+	if mgr.Exists(fmt.Sprint(swID)) {
+		t.Errorf("RemoveSwitch() failed to delete switch %d attributes when SWITCH_ATTR_RESTART_WARM=false", swID)
+	}
+}
