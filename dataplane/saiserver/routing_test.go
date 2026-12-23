@@ -97,7 +97,8 @@ func TestCreateNextHopGroup(t *testing.T) {
 			Type: saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP.Enum(),
 		},
 		wantAttr: &saipb.NextHopGroupAttribute{
-			Type: saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP.Enum(),
+			Type:         saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP.Enum(),
+			NextHopCount: proto.Uint32(0),
 		},
 	}, {
 		desc: "ecmp with members",
@@ -108,6 +109,8 @@ func TestCreateNextHopGroup(t *testing.T) {
 		},
 		wantAttr: &saipb.NextHopGroupAttribute{
 			Type:                    saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_ECMP_WITH_MEMBERS.Enum(),
+			NextHopCount:            proto.Uint32(1),
+			NextHopMemberList:       []uint64{3},
 			NextHopList:             []uint64{10},
 			NextHopMemberWeightList: []uint32{1},
 		},
@@ -204,6 +207,8 @@ func TestSetNextHopGroupAttribute(t *testing.T) {
 			NextHopList: []uint64{3},
 		},
 		wantAttr: &saipb.NextHopGroupAttribute{
+			NextHopCount:            proto.Uint32(1),
+			NextHopMemberList:       []uint64{4},
 			NextHopList:             []uint64{3},
 			NextHopMemberWeightList: []uint32{1},
 			Type:                    saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP.Enum(),
@@ -257,6 +262,107 @@ func TestSetNextHopGroupAttribute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNextHopGroupMemberCountAndList(t *testing.T) {
+	ctx := context.Background()
+	dplane := &fakeSwitchDataplane{}
+	c, mgr, stopFn := newTestNextHopGroup(t, dplane)
+	defer stopFn()
+
+	swID := mgr.NextID()
+	mgr.SetType(fmt.Sprint(swID), saipb.ObjectType_OBJECT_TYPE_SWITCH)
+	mgr.StoreAttributes(swID, &saipb.SwitchAttribute{EcmpHashIpv4: proto.Uint64(10), EcmpHashIpv6: proto.Uint64(10)})
+	mgr.StoreAttributes(10, &saipb.CreateHashRequest{
+		NativeHashFieldList: []saipb.NativeHashField{saipb.NativeHashField_NATIVE_HASH_FIELD_DST_IP},
+	})
+	mgr.StoreAttributes(20, &saipb.CreateNextHopRequest{Ip: []byte{10, 0, 0, 1}})
+	mgr.StoreAttributes(21, &saipb.CreateNextHopRequest{Ip: []byte{10, 0, 0, 2}})
+
+	checkCountAndMembers := func(nhgID uint64, wantCount uint32, wantMembers []uint64) {
+		t.Helper()
+		got, err := c.GetNextHopGroupAttribute(ctx, &saipb.GetNextHopGroupAttributeRequest{
+			Oid: nhgID,
+			AttrType: []saipb.NextHopGroupAttr{
+				saipb.NextHopGroupAttr_NEXT_HOP_GROUP_ATTR_NEXT_HOP_COUNT,
+				saipb.NextHopGroupAttr_NEXT_HOP_GROUP_ATTR_NEXT_HOP_MEMBER_LIST,
+			},
+		})
+		if err != nil {
+			t.Fatalf("GetNextHopGroupAttribute() failed: %v", err)
+		}
+		want := &saipb.NextHopGroupAttribute{
+			NextHopCount:      proto.Uint32(wantCount),
+			NextHopMemberList: wantMembers,
+		}
+		if d := cmp.Diff(got.GetAttr(), want, protocmp.Transform()); d != "" {
+			t.Errorf("GetNextHopGroupAttribute() diff (-got,+want):\n%s", d)
+		}
+	}
+
+	nhgResp, err := c.CreateNextHopGroup(ctx, &saipb.CreateNextHopGroupRequest{
+		Type: saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP.Enum(),
+	})
+	if err != nil {
+		t.Fatalf("CreateNextHopGroup() failed: %v", err)
+	}
+	nhgID := nhgResp.GetOid()
+	checkCountAndMembers(nhgID, 0, nil)
+
+	addMemberReq := func(nhID uint64) *saipb.CreateNextHopGroupMemberRequest {
+		return &saipb.CreateNextHopGroupMemberRequest{
+			NextHopGroupId: proto.Uint64(nhgID),
+			NextHopId:      proto.Uint64(nhID),
+			Weight:         proto.Uint32(1),
+		}
+	}
+
+	// Failed add on empty group must roll back both group member and groupIsV4.
+	dplane.addErrOnCall = dplane.addErrCount + 1
+	if _, err := c.CreateNextHopGroupMember(ctx, addMemberReq(20)); err == nil {
+		t.Fatalf("expected error on injected TableEntryAdd failure during add")
+	}
+	dplane.addErrOnCall = 0
+	checkCountAndMembers(nhgID, 0, nil)
+
+	m1, err := c.CreateNextHopGroupMember(ctx, addMemberReq(20))
+	if err != nil {
+		t.Fatalf("CreateNextHopGroupMember(1) failed: %v", err)
+	}
+	checkCountAndMembers(nhgID, 1, []uint64{m1.GetOid()})
+
+	m2, err := c.CreateNextHopGroupMember(ctx, addMemberReq(21))
+	if err != nil {
+		t.Fatalf("CreateNextHopGroupMember(2) failed: %v", err)
+	}
+	checkCountAndMembers(nhgID, 2, []uint64{m1.GetOid(), m2.GetOid()})
+
+	// Failed remove must roll back m1; removing m2 next proves m1 survived rollback.
+	dplane.addErrOnCall = dplane.addErrCount + 1
+	if _, err := c.RemoveNextHopGroupMember(ctx, &saipb.RemoveNextHopGroupMemberRequest{Oid: m1.GetOid()}); err == nil {
+		t.Fatalf("expected error on injected TableEntryAdd failure during remove")
+	}
+	dplane.addErrOnCall = 0
+	checkCountAndMembers(nhgID, 2, []uint64{m1.GetOid(), m2.GetOid()})
+
+	if _, err := c.RemoveNextHopGroupMember(ctx, &saipb.RemoveNextHopGroupMemberRequest{Oid: m2.GetOid()}); err != nil {
+		t.Fatalf("RemoveNextHopGroupMember(2) failed: %v", err)
+	}
+	checkCountAndMembers(nhgID, 1, []uint64{m1.GetOid()})
+
+	if _, err := c.RemoveNextHopGroupMember(ctx, &saipb.RemoveNextHopGroupMemberRequest{Oid: m1.GetOid()}); err != nil {
+		t.Fatalf("RemoveNextHopGroupMember(1) failed: %v", err)
+	}
+	checkCountAndMembers(nhgID, 0, nil)
+
+	// Empty ECMP_WITH_MEMBERS must also initialize NextHopCount=0 and queryable NextHopMemberList.
+	emptyECMP, err := c.CreateNextHopGroup(ctx, &saipb.CreateNextHopGroupRequest{
+		Type: saipb.NextHopGroupType_NEXT_HOP_GROUP_TYPE_ECMP_WITH_MEMBERS.Enum(),
+	})
+	if err != nil {
+		t.Fatalf("CreateNextHopGroup(empty ECMP_WITH_MEMBERS) failed: %v", err)
+	}
+	checkCountAndMembers(emptyECMP.GetOid(), 0, nil)
 }
 
 func TestCreateNextHopGroupMember(t *testing.T) {

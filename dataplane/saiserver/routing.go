@@ -443,6 +443,20 @@ func newNextHopGroup(mgr *attrmgr.AttrMgr, dataplane switchDataplaneAPI, s *grpc
 	return n
 }
 
+// syncMemberAttrs updates NextHopCount and NextHopMemberList in attrmgr for nhgid.
+func (nhg *nextHopGroup) syncMemberAttrs(nhgid uint64) {
+	group := nhg.groups[nhgid]
+	members := make([]uint64, 0, len(group))
+	for mid := range group {
+		members = append(members, mid)
+	}
+	slices.Sort(members)
+	nhg.mgr.StoreAttributes(nhgid, &saipb.NextHopGroupAttribute{
+		NextHopCount:      proto.Uint32(uint32(len(members))),
+		NextHopMemberList: members,
+	})
+}
+
 // CreateNextHopGroup creates a next hop group.
 func (nhg *nextHopGroup) CreateNextHopGroup(ctx context.Context, req *saipb.CreateNextHopGroupRequest) (*saipb.CreateNextHopGroupResponse, error) {
 	id := nhg.mgr.NextID()
@@ -459,6 +473,7 @@ func (nhg *nextHopGroup) CreateNextHopGroup(ctx context.Context, req *saipb.Crea
 			return nil, err
 		}
 		nhg.groups[id] = map[uint64]*groupMember{}
+		nhg.syncMemberAttrs(id)
 		return &saipb.CreateNextHopGroupResponse{
 			Oid: id,
 		}, nil
@@ -467,6 +482,7 @@ func (nhg *nextHopGroup) CreateNextHopGroup(ctx context.Context, req *saipb.Crea
 			return nil, err
 		}
 		nhg.groups[id] = map[uint64]*groupMember{}
+		nhg.syncMemberAttrs(id)
 
 		memReq := &saipb.CreateNextHopGroupMembersRequest{}
 		for i, nh := range req.GetNextHopList() {
@@ -511,8 +527,23 @@ func (nhg *nextHopGroup) updateNextHopGroupMember(ctx context.Context, nhgid, mi
 	if group == nil {
 		return status.Errorf(codes.FailedPrecondition, "group %d does not exist", nhgid)
 	}
+	prevMember, hadPrev := group[mid]
+	prevIsV4, hadIsV4 := nhg.groupIsV4[nhgid]
+	rollback := func() {
+		if hadPrev {
+			group[mid] = prevMember
+		} else {
+			delete(group, mid)
+		}
+		if hadIsV4 {
+			nhg.groupIsV4[nhgid] = prevIsV4
+		} else {
+			delete(nhg.groupIsV4, nhgid)
+		}
+	}
+
 	if m != nil {
-		if _, ok := nhg.groupIsV4[nhgid]; !ok { // Use the first member added to group to determine if the group is ipv4.
+		if !hadIsV4 { // Use the first member added to group to determine if the group is ipv4.
 			nhAttr := &saipb.GetNextHopAttributeResponse{}
 			err := nhg.mgr.PopulateAttributes(&saipb.GetNextHopAttributeRequest{
 				Oid:      m.nextHop,
@@ -539,6 +570,7 @@ func (nhg *nextHopGroup) updateNextHopGroupMember(ctx context.Context, nhgid, mi
 	swAttr := &saipb.GetSwitchAttributeResponse{}
 	switchID, err := nhg.mgr.GetUint64SwitchID()
 	if err != nil {
+		rollback()
 		return err
 	}
 	err = nhg.mgr.PopulateAttributes(&saipb.GetSwitchAttributeRequest{
@@ -546,6 +578,7 @@ func (nhg *nextHopGroup) updateNextHopGroupMember(ctx context.Context, nhgid, mi
 		AttrType: []saipb.SwitchAttr{saipb.SwitchAttr_SWITCH_ATTR_ECMP_HASH_IPV4, saipb.SwitchAttr_SWITCH_ATTR_ECMP_HASH_IPV6},
 	}, swAttr)
 	if err != nil {
+		rollback()
 		return fmt.Errorf("failed to retrieve hash id: %v", err)
 	}
 	hashID := swAttr.GetAttr().GetEcmpHashIpv6()
@@ -555,11 +588,13 @@ func (nhg *nextHopGroup) updateNextHopGroupMember(ctx context.Context, nhgid, mi
 	hashAttr := &saipb.HashAttribute{}
 	err = nhg.mgr.PopulateAllAttributes(fmt.Sprint(hashID), hashAttr)
 	if err != nil {
+		rollback()
 		return fmt.Errorf("failed to retrieve hash attrs: %v", err)
 	}
 
 	fieldsID, err := convertHashFields(hashAttr.GetNativeHashFieldList())
 	if err != nil {
+		rollback()
 		return fmt.Errorf("failed to compute hash fields: %v", err)
 	}
 
@@ -608,8 +643,12 @@ func (nhg *nextHopGroup) updateNextHopGroupMember(ctx context.Context, nhgid, mi
 			Actions: actions,
 		}},
 	}
-	_, err = nhg.dataplane.TableEntryAdd(ctx, entries)
-	return err
+	if _, err = nhg.dataplane.TableEntryAdd(ctx, entries); err != nil {
+		rollback()
+		return err
+	}
+	nhg.syncMemberAttrs(nhgid)
+	return nil
 }
 
 // SetNextHopGroupAttribute sets the attribute of the next hop group.
@@ -630,13 +669,6 @@ func (nhg *nextHopGroup) SetNextHopGroupAttribute(ctx context.Context, req *saip
 
 	// If next hop list is set, then replace all members.
 	if len(req.GetNextHopList()) > 0 {
-		attr := &saipb.NextHopGroupAttribute{}
-		if err := nhg.mgr.PopulateAllAttributes(fmt.Sprint(req.GetOid()), attr); err != nil {
-			return nil, err
-		}
-		attr.NextHopList = req.GetNextHopList()
-		attr.NextHopMemberWeightList = nil
-
 		switchID, err := nhg.mgr.GetUint64SwitchID()
 		if err != nil {
 			return nil, err
@@ -646,13 +678,14 @@ func (nhg *nextHopGroup) SetNextHopGroupAttribute(ctx context.Context, req *saip
 				return nil, err
 			}
 		}
+		weights := make([]uint32, 0, len(req.GetNextHopList()))
 		memReq := &saipb.CreateNextHopGroupMembersRequest{}
 		for i, nh := range req.GetNextHopList() {
 			weight := uint32(1)
 			if len(req.GetNextHopMemberWeightList()) > i {
 				weight = req.GetNextHopMemberWeightList()[i]
 			}
-			attr.NextHopMemberWeightList = append(attr.NextHopMemberWeightList, weight)
+			weights = append(weights, weight)
 			memReq.Reqs = append(memReq.Reqs, &saipb.CreateNextHopGroupMemberRequest{
 				Switch:         switchID,
 				NextHopGroupId: proto.Uint64(req.GetOid()),
@@ -663,7 +696,10 @@ func (nhg *nextHopGroup) SetNextHopGroupAttribute(ctx context.Context, req *saip
 		if _, err := attrmgr.InvokeAndSave(ctx, nhg.mgr, nhg.CreateNextHopGroupMembers, memReq); err != nil {
 			return nil, err
 		}
-		nhg.mgr.StoreAttributes(req.GetOid(), attr)
+		nhg.mgr.StoreAttributes(req.GetOid(), &saipb.NextHopGroupAttribute{
+			NextHopList:             req.GetNextHopList(),
+			NextHopMemberWeightList: weights,
+		})
 	}
 
 	return &saipb.SetNextHopGroupAttributeResponse{}, nil
@@ -676,6 +712,7 @@ func (nhg *nextHopGroup) RemoveNextHopGroup(_ context.Context, req *saipb.Remove
 		return nil, status.Errorf(codes.NotFound, "group %d does not exist", oid)
 	}
 	delete(nhg.groups, oid)
+	delete(nhg.groupIsV4, oid)
 
 	entry := fwdconfig.EntryDesc(fwdconfig.ExactEntry(
 		fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_NEXT_HOP_GROUP_ID).WithUint64(oid))).Build()
