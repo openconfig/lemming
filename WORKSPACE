@@ -43,16 +43,16 @@ http_archive(
 
 http_archive(
     name = "rules_cc",
-    sha256 = "6bcf1b46d9e629cbe4c96d7bfc56f61034c2193b7b16001201282ea50bef5d91",
-    strip_prefix = "rules_cc-0.2.27",
-    urls = ["https://github.com/bazelbuild/rules_cc/archive/refs/tags/0.2.27.tar.gz"],
+    sha256 = "e1922c18da2a3b8514a45d9c086ed840468c93b8ff1449f25bb837006733729e",
+    strip_prefix = "rules_cc-0.2.31",
+    urls = ["https://github.com/bazelbuild/rules_cc/archive/refs/tags/0.2.31.tar.gz"],
 )
 
 http_archive(
     name = "rules_python",
-    sha256 = "4765b9a4a9c6e0fb89f465aac5b5b0ac06589c9477144340859310777ad801a7",
-    strip_prefix = "rules_python-2.4.6",
-    url = "https://github.com/bazel-contrib/rules_python/releases/download/2.4.6/rules_python-2.4.6.tar.gz",
+    sha256 = "44e988b012873b47c710f53bfcd561e023f90417eb2991da61cf9205e2f16f6a",
+    strip_prefix = "rules_python-2.5.2",
+    url = "https://github.com/bazel-contrib/rules_python/releases/download/2.5.2/rules_python-2.5.2.tar.gz",
 )
 
 http_archive(
@@ -74,8 +74,8 @@ http_archive(
 
 http_archive(
     name = "build_bazel_rules_swift",
-    sha256 = "d2a96eed71684877051e88dd2c2a772edbdb754de488cee066dd72cce240cfc6",
-    url = "https://github.com/bazelbuild/rules_swift/releases/download/4.2.2/rules_swift.4.2.2.tar.gz",
+    sha256 = "d8bddcdfe6506ea2ef4326d8da93213c1f8c0cd1bc05d3479b99bb22da859786",
+    url = "https://github.com/bazelbuild/rules_swift/releases/download/4.5.0/rules_swift.4.5.0.tar.gz",
 )
 
 http_archive(
@@ -87,19 +87,19 @@ http_archive(
 
 http_archive(
     name = "io_bazel_rules_go",
-    sha256 = "d4a6e93dc63944172bc3b915a11bfa8d7391c9f1fdc11d7e43724f497617f0e5",
+    sha256 = "f27f6f8c2efc359ca23ee8c149180c75d6fefe6435236046c769fc387e8c8297",
     urls = [
-        "https://mirror.bazel.build/github.com/bazel-contrib/rules_go/releases/download/v0.65.0/rules_go-v0.65.0.zip",
-        "https://github.com/bazel-contrib/rules_go/releases/download/v0.65.0/rules_go-v0.65.0.zip",
+        "https://mirror.bazel.build/github.com/bazel-contrib/rules_go/releases/download/v0.66.0/rules_go-v0.66.0.zip",
+        "https://github.com/bazel-contrib/rules_go/releases/download/v0.66.0/rules_go-v0.66.0.zip",
     ],
 )
 
 http_archive(
     name = "bazel_gazelle",
-    sha256 = "9dae87c03ea06b2990b8836256909a18367e191f885d5bb1d030e8ba80491b42",
+    sha256 = "2f3768d1c257ee6802680397ffadd3d84bb7f0ee3a5944b9a810181ba76e52df",
     urls = [
-        "https://mirror.bazel.build/github.com/bazelbuild/bazel-gazelle/releases/download/v0.54.0/bazel-gazelle-v0.54.0.tar.gz",
-        "https://github.com/bazelbuild/bazel-gazelle/releases/download/v0.54.0/bazel-gazelle-v0.54.0.tar.gz",
+        "https://mirror.bazel.build/github.com/bazelbuild/bazel-gazelle/releases/download/v0.55.0/bazel-gazelle-v0.55.0.tar.gz",
+        "https://github.com/bazelbuild/bazel-gazelle/releases/download/v0.55.0/bazel-gazelle-v0.55.0.tar.gz",
     ],
 )
 
@@ -112,9 +112,9 @@ http_archive(
 
 http_archive(
     name = "rules_oci",
-    sha256 = "243eac87ec41d68d1d9e6d21884a50ec28e031f702b0b9fcdc7f97c3f3d5389a",
-    strip_prefix = "rules_oci-2.3.3",
-    url = "https://github.com/bazel-contrib/rules_oci/releases/download/v2.3.3/rules_oci-v2.3.3.tar.gz",
+    sha256 = "100b4fa90d9a7d341c3bf02c2354106c2a87ddaaaa8b91fef65c391877797a38",
+    strip_prefix = "rules_oci-2.3.5",
+    url = "https://github.com/bazel-contrib/rules_oci/releases/download/v2.3.5/rules_oci-v2.3.5.tar.gz",
 )
 
 http_archive(
@@ -128,18 +128,18 @@ http_archive(
 
 http_archive(
     name = "googleapis",
-    sha256 = "22358a4b9279ae96c72a165cd18bbfd1d337f524eace7f000c2a5e8af1809e32",
-    strip_prefix = "googleapis-4a5e0c5f4116f213ba5495c72c72fb2f1e6ad984",
+    sha256 = "5f35fc485c828717022e47b67abbc473ece0e7abbd35b04efcdbc91cdcf0f233",
+    strip_prefix = "googleapis-53f74ec4ed5e9398c6cf5d46bf1ce9f604a59d13",
     urls = [
-        "https://github.com/googleapis/googleapis/archive/4a5e0c5f4116f213ba5495c72c72fb2f1e6ad984.zip",
+        "https://github.com/googleapis/googleapis/archive/53f74ec4ed5e9398c6cf5d46bf1ce9f604a59d13.zip",
     ],
 )
 
 http_archive(
     name = "rules_distroless",
-    sha256 = "1d74bebf851385a92858337acd98f612bea446588d6b1ea7a46400bb13c9a50c",
-    strip_prefix = "rules_distroless-0.11.0",
-    url = "https://github.com/GoogleContainerTools/rules_distroless/releases/download/v0.11.0/rules_distroless-v0.11.0.tar.gz",
+    sha256 = "42cc94bea06a871dffe857edab3fa6dfc57d491ffcc4eda08ea1b599ef631430",
+    strip_prefix = "rules_distroless-0.11.2",
+    url = "https://github.com/GoogleContainerTools/rules_distroless/releases/download/v0.11.2/rules_distroless-v0.11.2.tar.gz",
 )
 
 http_archive(
@@ -152,9 +152,9 @@ http_archive(
 # The non-polyfill version of this is needed by rules_proto below.
 http_archive(
     name = "bazel_features",
-    sha256 = "790b660c9cb35adb91071a4f6e62d29988a7383cbb948b39aa7c0065eea1e035",
-    strip_prefix = "bazel_features-1.54.1",
-    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.54.1/bazel_features-v1.54.1.tar.gz",
+    sha256 = "2e2fdac7059d6f365253f1fdb8651f1fb3de5a55a3e5b8ad2a1208e8bf35673f",
+    strip_prefix = "bazel_features-1.59.0",
+    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.59.0/bazel_features-v1.59.0.tar.gz",
 )
 
 load("@bazel_features//:deps.bzl", "bazel_features_deps")
@@ -316,14 +316,14 @@ load("@rules_oci//oci:pull.bzl", "oci_pull")
 
 oci_pull(
     name = "debian_bookworm",
-    digest = "sha256:2dc419c6d7fe3dad0a2f9fd469c34cc90b0f9ba642d8fde837fe3d7d34a0e7f1",  # bookworm as of 06/20/24
+    digest = "sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c",  # bookworm as of 06/20/24
     image = "debian",
     platforms = ["linux/amd64"],
 )
 
 oci_pull(
     name = "distroless_static_debug_nonroot",
-    digest = "sha256:448810357cc8e67b7208988abdba0f5ec3d3aebee0a5b13eb624979792cffc0f",  # debug-nonroot as of 06/20/24
+    digest = "sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a",  # debug-nonroot as of 06/20/24
     image = "gcr.io/distroless/static",
     platforms = ["linux/amd64"],
 )
