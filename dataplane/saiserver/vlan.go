@@ -16,6 +16,7 @@ package saiserver
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -163,6 +164,20 @@ func (vlan *vlan) CreateVlan(ctx context.Context, r *saipb.CreateVlanRequest) (*
 	vlan.vlans[id] = map[uint64]*vlanMember{}
 	vlan.oidByVId[r.GetVlanId()] = id
 	vlan.mu.Unlock()
+	floodID := fmt.Sprintf("vlan_flood_%d", r.GetVlanId())
+	if _, err := vlan.dataplane.PortCreate(ctx, &fwdpb.PortCreateRequest{
+		ContextId: &fwdpb.ContextId{Id: vlan.dataplane.ID()},
+		Port:      &fwdpb.PortDesc{PortType: fwdpb.PortType_PORT_TYPE_AGGREGATE_PORT, PortId: &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: floodID}}},
+	}); err != nil {
+		return nil, err
+	}
+	if _, err := vlan.dataplane.PortUpdate(ctx, &fwdpb.PortUpdateRequest{
+		ContextId: &fwdpb.ContextId{Id: vlan.dataplane.ID()},
+		PortId:    &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: floodID}},
+		Update:    &fwdpb.PortUpdateDesc{Port: &fwdpb.PortUpdateDesc_AggregateAlgo{AggregateAlgo: &fwdpb.AggregatePortAlgorithmUpdateDesc{Hash: fwdpb.AggregateHashAlgorithm_AGGREGATE_HASH_ALGORITHM_FLOOD}}},
+	}); err != nil {
+		return nil, err
+	}
 	return &saipb.CreateVlanResponse{
 		Oid: id,
 	}, nil
@@ -191,6 +206,12 @@ func (vlan *vlan) RemoveVlan(ctx context.Context, r *saipb.RemoveVlanRequest) (*
 		if err != nil {
 			return nil, err
 		}
+	}
+	if _, err := vlan.dataplane.ObjectDelete(ctx, &fwdpb.ObjectDeleteRequest{
+		ContextId: &fwdpb.ContextId{Id: vlan.dataplane.ID()},
+		ObjectId:  &fwdpb.ObjectId{Id: fmt.Sprintf("vlan_flood_%d", vId)},
+	}); err != nil {
+		return nil, err
 	}
 	// Update the internal map.
 	vlan.mu.Lock()
@@ -280,6 +301,9 @@ func (vlan *vlan) CreateVlanMember(ctx context.Context, r *saipb.CreateVlanMembe
 		if vlan.ri != nil {
 			vlan.ri.onVlanMemberRemoved(ctx, preVlanOid, prevUntagged, oldRemaining)
 		}
+		if err := vlan.updateFloodMember(ctx, prevUntagged.Vid, portID, false); err != nil {
+			return nil, err
+		}
 	}
 
 	restorePrevUntagged := func(restoreVlanTable bool) {
@@ -291,7 +315,7 @@ func (vlan *vlan) CreateVlanMember(ctx context.Context, r *saipb.CreateVlanMembe
 				fwdconfig.EntryDesc(fwdconfig.ExactEntry(fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_PORT_INPUT).WithUint64(nid.GetNid())))).Build()
 			restoreReq.Entries[0].Actions = []*fwdpb.ActionDesc{
 				fwdconfig.Action(fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)).Build(),
-				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithUint64Value(uint64(prevUntagged.Vid))).Build(),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithValue(binary.BigEndian.AppendUint16(nil, uint16(prevUntagged.Vid)))).Build(),
 			}
 			_, _ = vlan.dataplane.TableEntryAdd(ctx, restoreReq)
 		}
@@ -303,6 +327,7 @@ func (vlan *vlan) CreateVlanMember(ctx context.Context, r *saipb.CreateVlanMembe
 		if vlan.ri != nil {
 			_ = vlan.ri.onVlanMemberAdded(ctx, preVlanOid, prevUntagged, restoredMembers)
 		}
+		_ = vlan.updateFloodMember(ctx, prevUntagged.Vid, portID, true)
 	}
 
 	// Program VlanTable when adding an untagged member or the first tagged membership
@@ -314,7 +339,7 @@ func (vlan *vlan) CreateVlanMember(ctx context.Context, r *saipb.CreateVlanMembe
 		if r.GetVlanTaggingMode() != saipb.VlanTaggingMode_VLAN_TAGGING_MODE_TAGGED {
 			vlanReq.Entries[0].Actions = []*fwdpb.ActionDesc{
 				fwdconfig.Action(fwdconfig.EncapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)).Build(),
-				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithUint64Value(uint64(vId))).Build(),
+				fwdconfig.Action(fwdconfig.UpdateAction(fwdpb.UpdateType_UPDATE_TYPE_SET, fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithValue(binary.BigEndian.AppendUint16(nil, uint16(vId)))).Build(),
 			}
 		}
 		if _, err := vlan.dataplane.TableEntryAdd(ctx, vlanReq); err != nil {
@@ -351,6 +376,35 @@ func (vlan *vlan) CreateVlanMember(ctx context.Context, r *saipb.CreateVlanMembe
 			}
 			return nil, err
 		}
+	}
+
+	if programVlanTable {
+		var outputs []*fwdpb.ActionDesc
+		if r.GetVlanTaggingMode() == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_UNTAGGED || r.GetVlanTaggingMode() == saipb.VlanTaggingMode_VLAN_TAGGING_MODE_PRIORITY_TAGGED {
+			outputs = []*fwdpb.ActionDesc{fwdconfig.Action(fwdconfig.DecapAction(fwdpb.PacketHeaderId_PACKET_HEADER_ID_ETHERNET_VLAN)).Build()}
+		}
+		if _, err := vlan.dataplane.PortUpdate(ctx, &fwdpb.PortUpdateRequest{
+			ContextId: &fwdpb.ContextId{Id: vlan.dataplane.ID()},
+			PortId:    &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(portID)}},
+			Update:    &fwdpb.PortUpdateDesc{Port: &fwdpb.PortUpdateDesc_Kernel{Kernel: &fwdpb.KernelPortUpdateDesc{Inputs: getPreIngressPipeline(), Outputs: outputs}}},
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := vlan.updateFloodMember(ctx, vId, portID, true); err != nil {
+		return nil, err
+	}
+	floodReq := fwdconfig.TableEntryAddRequest(vlan.dataplane.ID(), FloodTable).AppendEntry(
+		fwdconfig.EntryDesc(fwdconfig.ExactEntry(
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_VLAN_TAG).WithBytes(binary.BigEndian.AppendUint16(nil, uint16(vId))),
+			fwdconfig.PacketFieldBytes(fwdpb.PacketFieldNum_PACKET_FIELD_NUM_PACKET_ACTION).WithBytes([]byte{1}),
+		)),
+		fwdconfig.TransmitAction(fmt.Sprintf("vlan_flood_%d", vId)),
+		fwdconfig.BridgeLearnAction(FDBTable),
+		fwdconfig.LookupAction(FDBTable),
+	).Build()
+	if _, err := vlan.dataplane.TableEntryAdd(ctx, floodReq); err != nil {
+		return nil, err
 	}
 
 	vlan.mgr.SetType(fmt.Sprint(mOid), saipb.ObjectType_OBJECT_TYPE_VLAN_MEMBER)
@@ -395,6 +449,10 @@ func (vlan *vlan) RemoveVlanMember(ctx context.Context, r *saipb.RemoveVlanMembe
 		}
 	}
 
+	if err := vlan.updateFloodMember(ctx, member.Vid, member.PortID, false); err != nil {
+		return nil, err
+	}
+
 	vlan.mu.Lock()
 	delete(vlan.vlans[targetVlanOid], r.GetOid())
 	remaining := vlan.membersForVlanLocked(targetVlanOid)
@@ -417,6 +475,20 @@ func (vlan *vlan) CreateVlanMembers(ctx context.Context, r *saipb.CreateVlanMemb
 		resp.Resps = append(resp.Resps, res)
 	}
 	return resp, nil
+}
+
+func (vlan *vlan) updateFloodMember(ctx context.Context, vid uint32, portID uint64, add bool) error {
+	pid := &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprint(portID)}}
+	upd := &fwdpb.PortUpdateDesc{Port: &fwdpb.PortUpdateDesc_AggregateDel{AggregateDel: &fwdpb.AggregatePortRemoveMemberUpdateDesc{PortId: pid}}}
+	if add {
+		upd = &fwdpb.PortUpdateDesc{Port: &fwdpb.PortUpdateDesc_AggregateAdd{AggregateAdd: &fwdpb.AggregatePortAddMemberUpdateDesc{PortId: pid, InstanceCount: 1}}}
+	}
+	_, err := vlan.dataplane.PortUpdate(ctx, &fwdpb.PortUpdateRequest{
+		ContextId: &fwdpb.ContextId{Id: vlan.dataplane.ID()},
+		PortId:    &fwdpb.PortId{ObjectId: &fwdpb.ObjectId{Id: fmt.Sprintf("vlan_flood_%d", vid)}},
+		Update:    upd,
+	})
+	return err
 }
 
 func (vlan *vlan) Reset() {
